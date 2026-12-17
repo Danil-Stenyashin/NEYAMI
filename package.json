@@ -1,7 +1,7 @@
 {
   "name": "neyami",
   "productName": "NEYAMI",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "NEYAMI — свободный музыкальный сервис с честной и управляемой волной рекомендаций",
   "type": "module",

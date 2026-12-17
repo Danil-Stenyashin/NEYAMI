@@ -402,3 +402,9 @@ button:disabled { opacity: .6; cursor: wait; }
   .back { position: static; flex: none; }
   .back:disabled { display: none; }
 }
+
+.profile-bar { margin: 28px 0 14px; gap: 4px; border-top: 1px solid var(--border); padding-top: 14px; }
+.profile-bar a { margin-right: auto; overflow-wrap: anywhere; }
+.profile-bar .ghost { padding: 6px; font-size: 13px; }
+.profile-bar + .row input[type=search] { flex: 1; min-width: 135px; }
+.collection { margin-top: 14px; }
