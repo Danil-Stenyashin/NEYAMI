@@ -56,10 +56,12 @@ function writePrefs(patch) {
 }
 
 // ---------- сервер ----------
+const bindAddress = () => lan ? undefined : '127.0.0.1';
 function portIsFree(p) {
   return new Promise((resolve) => {
     const probe = net.createServer().once('error', () => resolve(false));
-    probe.listen(p, () => probe.close(() => resolve(true)));
+    // On Windows a wildcard IPv6 probe can succeed while 127.0.0.1 is busy.
+    probe.listen(p, bindAddress(), () => probe.close(() => resolve(true)));
   });
 }
 async function findPort() {
@@ -98,7 +100,7 @@ async function start() {
     downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined) });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, lan ? undefined : '127.0.0.1', () => { port = server.address().port; resolve(); });
+    server.listen(port, bindAddress(), () => { port = server.address().port; resolve(); });
   });
   console.log(`NEYAMI: http://localhost:${port}`);
   const { desktopSoundCloud } = await import('./soundcloud-controller.mjs');
