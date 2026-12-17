@@ -2,6 +2,7 @@
 //   --open   открыть NEYAMI в системном браузере (NEYAMI_BROWSER=edge для окна Edge)
 //   PORT, DATA_DIR — порт и папка с данными
 import { readConfig } from './config.js';
+import { createDownloader } from './ytdlp.js';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { createSoundCloud, readSoundCloudEnv } from './soundcloud.js';
@@ -48,7 +49,7 @@ function openApp(url) {
 }
 
 
-const server = createApp({ dataDir: config.DATA_DIR, soundCloud,
+const server = createApp({ dataDir: config.DATA_DIR, soundCloud, downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined),
   desktopBrokerEnabled: config.NEYAMI_SOUNDCLOUD_DESKTOP_BROKER === '1' });
 server.on('error', (err) => {
   if (err.code !== 'EADDRINUSE') throw err;

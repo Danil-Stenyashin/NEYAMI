@@ -1,3 +1,4 @@
+import { createDownloader } from './ytdlp.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,15 +36,26 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-export function createApp({ dataDir = path.join(ROOT, 'data'), soundCloud = createSoundCloud(), desktopBrokerEnabled = false } = {}) {
+export function createApp({ dataDir = path.join(ROOT, 'data'), soundCloud = createSoundCloud(), desktopBrokerEnabled = false, downloader = createDownloader() } = {}) {
   const desktopBroker = desktopBrokerEnabled && soundCloud.configured ? createDesktopBroker({ soundCloud, origin: soundCloud.origin }) : null;
   const uploadsDir = path.join(dataDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   const db = openDb(path.join(dataDir, 'neyami.db'));
   const q = (sql) => db.prepare(sql);
+  // Архив из старых версий доступен отдельно. Группируем только одинаковые файлы.
+  const legacy = new Map();
+  const duplicates = new Set(q("SELECT size FROM tracks WHERE source='archive' GROUP BY size HAVING COUNT(*) > 1").all().map(row => row.size));
+  for (const row of q("SELECT id, title, size, file, source_url FROM tracks WHERE source='archive' ORDER BY id").all()) {
+    let key = row.id;
+    if (duplicates.has(row.size) && /^[a-f0-9]+\.[a-z0-9]+$/i.test(row.file) && row.size <= MAX_UPLOAD) {
+      try { key = crypto.createHash('sha256').update(fs.readFileSync(path.join(uploadsDir, row.file))).digest('hex'); } catch { /* missing file */ }
+    }
+    if (!legacy.has(key)) legacy.set(key, row);
+  }
   // Старые синтезированные WAV остаются на диске для обратимости обновления.
   db.exec(`CREATE TEMP VIEW catalog AS SELECT * FROM tracks
-    WHERE NOT (description = 'Синтезированный демо-трек.' AND mime = 'audio/wav'
+    WHERE size > 0 AND mime LIKE 'audio/%' AND COALESCE(source, '') <> 'archive'
+      AND NOT (description = 'Синтезированный демо-трек.' AND mime = 'audio/wav'
       AND size = 768044 AND duration = 24 AND user_id IN
       (SELECT id FROM users WHERE bio LIKE 'Демо-артист:%'))`);
   // All legacy seed users share a single salted hash. Keep unrelated accounts intact.
@@ -166,6 +178,43 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), soundCloud = crea
     if (token) { soundCloud.forget(token); q('DELETE FROM sessions WHERE token = ?').run(token); }
     send(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' });
   });
+
+  route('GET', '/api/legacy', (req, res) => {
+    const links = q("SELECT title,source_url FROM tracks WHERE mime='text/html' AND size=0").all();
+    send(res, 200, { files: [...legacy.values()].map(({id, title}) => ({id, title})),
+      links: links.filter(x => /^https:\/\/music\.yandex\.(ru|com)\//i.test(x.source_url)) });
+  });
+  route('GET', '/api/legacy/:id', (req, res, params) => {
+    const item = [...legacy.values()].find(x => x.id === Number(params.id));
+    if (!item || path.basename(item.file) !== item.file) throw new HttpError(404, 'Запись не найдена');
+    const file = path.join(uploadsDir, item.file);
+    if (!fs.existsSync(file)) throw new HttpError(404, 'Файл не найден');
+    res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': fs.statSync(file).size, 'X-Content-Type-Options': 'nosniff' });
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  });
+
+  // yt-dlp runs only for requests from the local NEYAMI window.
+  for (const action of ['search', 'download']) {
+    route('POST', '/api/local-sc/' + action, async (req, res) => {
+      if (!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+          !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(req.headers.host) ||
+          req.headers.origin !== 'http://' + req.headers.host || req.headers['x-forwarded-for'] ||
+          req.headers['content-type'] !== 'application/json') throw new HttpError(403, 'Поиск через yt-dlp доступен только на этом компьютере.');
+      const body = await readJson(req, 2048);
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      if (action === 'search') return send(res, 200, { items: await downloader.search(body?.q, controller.signal) });
+      requireUser(req);
+      if (body?.authorized !== true) throw new HttpError(400, 'Подтвердите права на запись');
+      const audio = await downloader.download(body.link, controller.signal);
+      const type = audio.toString('ascii', 0, 4) === 'RIFF' ? 'audio/wav'
+        : audio.toString('ascii', 4, 8) === 'ftyp' ? 'audio/mp4'
+        : audio.toString('ascii', 0, 4) === 'OggS' ? 'audio/ogg'
+        : audio[0] === 255 && (audio[1] & 246) === 240 ? 'audio/aac' : 'audio/mpeg';
+      res.writeHead(200, { 'Content-Type': type, 'Content-Length': audio.length, 'X-Content-Type-Options': 'nosniff' });
+      res.end(audio);
+    });
+  }
 
   // Private catalog only: no media payloads, tokens stay in the server session.
   const scSession = (req) => {

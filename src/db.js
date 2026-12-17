@@ -117,6 +117,8 @@ CREATE TABLE IF NOT EXISTS taste_forgotten (
 
 // Колонки, добавленные после первой версии: досоздаём их в уже существующих базах
 const MIGRATIONS = [
+  ['tracks', 'source', "TEXT NOT NULL DEFAULT 'upload'"],
+  ['tracks', 'source_url', 'TEXT'],
   ['tracks', 'features', 'TEXT'],
   ['wave_settings', 'context', 'INTEGER NOT NULL DEFAULT 1'],
 ];
