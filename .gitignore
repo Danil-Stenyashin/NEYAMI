@@ -3,3 +3,8 @@ data/
 *.log
 .DS_Store
 dist/
+
+.env
+.env.*
+!.env.example
+__pycache__/

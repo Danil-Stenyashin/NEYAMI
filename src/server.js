@@ -5,7 +5,9 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openDb, parseTags, encodeTags, decodeTags } from './db.js';
 import { hashPassword, verifyPassword, newToken, parseCookies } from './auth.js';
-import { recommend, bridge, buildContext, describeProfile, buildContextSignals, buildProfiles, applyTagOverrides, buildSoundProfile } from './recommender.js';
+import { CALLBACK, SoundCloudError, soundCloudHeaders, createSoundCloud } from './soundcloud.js';
+import { createDesktopBroker, DESKTOP_SC } from './soundcloud-desktop.js';
+import { recommend, bridge, mixWave, buildContext, describeProfile, buildContextSignals, buildProfiles, applyTagOverrides, buildSoundProfile } from './recommender.js';
 import { sanitizeFeatures, describeSound } from './sound.js';
 import { BINS, bestMoment, segmentsToBins, seekBin } from './moments.js';
 
@@ -33,11 +35,23 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
+export function createApp({ dataDir = path.join(ROOT, 'data'), soundCloud = createSoundCloud(), desktopBrokerEnabled = false } = {}) {
+  const desktopBroker = desktopBrokerEnabled && soundCloud.configured ? createDesktopBroker({ soundCloud, origin: soundCloud.origin }) : null;
   const uploadsDir = path.join(dataDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   const db = openDb(path.join(dataDir, 'neyami.db'));
   const q = (sql) => db.prepare(sql);
+  // Старые синтезированные WAV остаются на диске для обратимости обновления.
+  db.exec(`CREATE TEMP VIEW catalog AS SELECT * FROM tracks
+    WHERE NOT (description = 'Синтезированный демо-трек.' AND mime = 'audio/wav'
+      AND size = 768044 AND duration = 24 AND user_id IN
+      (SELECT id FROM users WHERE bio LIKE 'Демо-артист:%'))`);
+  // All legacy seed users share a single salted hash. Keep unrelated accounts intact.
+  db.exec(`CREATE TEMP VIEW active_users AS SELECT * FROM users
+    WHERE pass_hash NOT IN (SELECT DISTINCT u.pass_hash FROM users u JOIN tracks t ON t.user_id=u.id
+      WHERE u.bio LIKE 'Демо-артист:%' AND t.description='Синтезированный демо-трек.'
+        AND t.mime='audio/wav' AND t.size=768044 AND t.duration=24)`);
+  db.function('fold', (value) => String(value).normalize('NFC').toLowerCase());
 
   // ---------- helpers ----------
   const send = (res, status, body, headers = {}) => {
@@ -65,7 +79,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   const currentUser = (req) => {
     const token = parseCookies(req.headers.cookie).sid;
     if (!token) return null;
-    const row = q(`SELECT u.id, u.username, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id
+    const row = q(`SELECT u.id, u.username, s.created_at FROM sessions s JOIN active_users u ON u.id = s.user_id
                    WHERE s.token = ?`).get(token);
     if (!row || Date.now() - row.created_at > SESSION_TTL) return null;
     return { id: row.id, username: row.username };
@@ -77,9 +91,11 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   };
 
   // За HTTPS-прокси или туннелем (например, для iPhone вне дома) cookie помечается Secure
-  const isHttps = (req) => req.socket.encrypted || String(req.headers['x-forwarded-proto'] ?? '').startsWith('https');
+  const isHttps = (req) => req.socket.encrypted || (['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && req.headers['x-forwarded-proto'] === 'https');
 
   const startSession = (req, res, userId, user) => {
+    const previous = parseCookies(req.headers.cookie).sid;
+    if (previous) { soundCloud.forget(previous); q('DELETE FROM sessions WHERE token = ?').run(previous); }
     const token = newToken();
     q('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)').run(token, userId, Date.now());
     send(res, 200, { user }, {
@@ -88,12 +104,12 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   };
 
   const TRACK_SELECT = `
-    SELECT t.id, t.user_id, t.title, t.description, t.tags, t.explicit, t.duration, t.energy_peak, t.features, t.created_at,
+    SELECT t.id, t.user_id, t.title, t.file, t.description, t.tags, t.explicit, t.duration, t.energy_peak, t.features, t.created_at,
            u.username AS artist,
            (SELECT COUNT(*) FROM reactions r WHERE r.track_id = t.id AND r.value = 1) AS likes,
            (SELECT COUNT(*) FROM events e WHERE e.track_id = t.id AND e.type = 'play') AS plays,
            COALESCE((SELECT value FROM reactions mr WHERE mr.track_id = t.id AND mr.user_id = ?), 0) AS my_reaction
-    FROM tracks t JOIN users u ON u.id = t.user_id`;
+    FROM catalog t JOIN users u ON u.id = t.user_id`;
 
   const heatStmt = () => q('SELECT bin, heard, seeks FROM track_heat WHERE track_id = ?');
   const loadHeat = (trackId) => {
@@ -104,7 +120,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
 
   const toTrack = (r) => ({
     moment: bestMoment(loadHeat(r.id), r.duration, r.energy_peak),
-    id: r.id, title: r.title, description: r.description, tags: decodeTags(r.tags),
+    id: r.id, version: r.file.split('.')[0], title: r.title, description: r.description, tags: decodeTags(r.tags),
     explicit: Boolean(r.explicit), duration: r.duration, created_at: r.created_at,
     artist: { id: r.user_id, username: r.artist },
     likes: r.likes, plays: r.plays, my_reaction: r.my_reaction,
@@ -128,9 +144,10 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   route('POST', '/api/register', async (req, res) => {
     const { username, password } = await readJson(req);
     const name = String(username ?? '').trim();
+    if (typeof username !== 'string' || typeof password !== 'string') throw new HttpError(400, 'Введите имя и пароль');
     if (!/^[\p{L}\p{N}_.-]{3,32}$/u.test(name)) throw new HttpError(400, 'Имя: 3–32 символа, буквы, цифры, _ . -');
     if (String(password ?? '').length < 8) throw new HttpError(400, 'Пароль — минимум 8 символов');
-    if (q('SELECT 1 FROM users WHERE username = ?').get(name)) throw new HttpError(409, 'Имя уже занято');
+    if (q('SELECT 1 FROM users WHERE fold(username) = fold(?)').get(name)) throw new HttpError(409, 'Имя уже занято');
     const { lastInsertRowid } = q('INSERT INTO users (username, pass_hash, created_at) VALUES (?, ?, ?)')
       .run(name, hashPassword(String(password)), Date.now());
     startSession(req, res, Number(lastInsertRowid), { id: Number(lastInsertRowid), username: name });
@@ -138,15 +155,38 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
 
   route('POST', '/api/login', async (req, res) => {
     const { username, password } = await readJson(req);
-    const row = q('SELECT id, username, pass_hash FROM users WHERE username = ?').get(String(username ?? ''));
-    if (!row || !verifyPassword(String(password ?? ''), row.pass_hash)) throw new HttpError(401, 'Неверное имя или пароль');
+    const name = String(username ?? '').trim();
+    const row = q('SELECT id, username, pass_hash FROM active_users WHERE fold(username) = fold(?) ORDER BY username = ? COLLATE BINARY DESC LIMIT 1').get(name, name);
+    if (typeof username !== 'string' || typeof password !== 'string' || !row || !verifyPassword(password, row.pass_hash)) throw new HttpError(401, 'Неверное имя или пароль');
     startSession(req, res, row.id, { id: row.id, username: row.username });
   });
 
   route('POST', '/api/logout', async (req, res) => {
     const token = parseCookies(req.headers.cookie).sid;
-    if (token) q('DELETE FROM sessions WHERE token = ?').run(token);
+    if (token) { soundCloud.forget(token); q('DELETE FROM sessions WHERE token = ?').run(token); }
     send(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' });
+  });
+
+  // Private catalog only: no media payloads, tokens stay in the server session.
+  const scSession = (req) => {
+    requireUser(req);
+    return parseCookies(req.headers.cookie).sid;
+  };
+  const scSend = (res, body) => send(res, 200, body, soundCloudHeaders());
+  route('GET', '/api/soundcloud/status', (req, res) => scSend(res, soundCloud.status(req, scSession(req))));
+  route('POST', '/api/soundcloud/connect', (req, res) => scSend(res, { url: soundCloud.begin(req, scSession(req)) }));
+  route('GET', CALLBACK, async (req, res, _params, url) => {
+    if (desktopBroker && await desktopBroker.callback(req, res, url.searchParams)) return;
+    const sid = currentUser(req) ? parseCookies(req.headers.cookie).sid : null;
+    const outcome = sid ? await soundCloud.callback(req, sid, url.searchParams) : 'expired';
+    res.writeHead(303, { ...soundCloudHeaders(), Location: '/#/sources?connection=' + outcome });
+    res.end();
+  });
+  route('GET', '/api/soundcloud/items/:key', async (req, res, params, url) => {
+    scSend(res, await soundCloud.items(req, scSession(req), params.key, url.searchParams.get('cursor'), url.searchParams.get('q')));
+  });
+  route('POST', '/api/soundcloud/disconnect', async (req, res) => {
+    scSend(res, await soundCloud.disconnect(req, scSession(req)));
   });
 
   route('GET', '/api/me', async (req, res) => send(res, 200, { user: currentUser(req) }));
@@ -158,8 +198,8 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
     const args = [me?.id ?? 0];
     const text = url.searchParams.get('q')?.trim();
     if (text) {
-      where.push('(t.title LIKE ? OR u.username LIKE ? OR t.tags LIKE ? OR t.description LIKE ?)');
-      const like = `%${text.replace(/[%_]/g, '')}%`;
+      where.push('(fold(t.title) LIKE ? OR fold(u.username) LIKE ? OR fold(t.tags) LIKE ? OR fold(t.description) LIKE ?)');
+      const like = `%${text.toLowerCase().normalize('NFC').replace(/[%_]/g, '')}%`;
       args.push(like, like, like, like);
     }
     const tag = parseTags(url.searchParams.get('tag') ?? '')[0];
@@ -185,7 +225,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   route('POST', '/api/tracks', async (req, res, _p, url) => {
     const me = requireUser(req);
     const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
-    const ext = AUDIO_TYPES[mime];
+    const ext = Object.hasOwn(AUDIO_TYPES, mime) && AUDIO_TYPES[mime];
     if (!ext) throw new HttpError(415, 'Поддерживаются mp3, ogg, opus, wav, flac, m4a, aac, webm');
     const declared = Number(req.headers['content-length'] ?? 0);
     if (declared > MAX_UPLOAD) throw new HttpError(413, 'Файл больше 100 МБ');
@@ -224,7 +264,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
 
   route('DELETE', '/api/tracks/:id', async (req, res, p) => {
     const me = requireUser(req);
-    const row = q('SELECT user_id, file FROM tracks WHERE id = ?').get(Number(p.id));
+    const row = q('SELECT user_id, file FROM catalog WHERE id = ?').get(Number(p.id));
     if (!row) throw new HttpError(404, 'Трек не найден');
     if (row.user_id !== me.id) throw new HttpError(403, 'Удалять можно только свои треки');
     q('DELETE FROM tracks WHERE id = ?').run(Number(p.id));
@@ -233,8 +273,10 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   });
 
   route('GET', '/api/tracks/:id/stream', async (req, res, p) => {
-    const row = q('SELECT file, mime FROM tracks WHERE id = ?').get(Number(p.id));
+    const row = q('SELECT file, mime FROM catalog WHERE id = ?').get(Number(p.id));
     if (!row) throw new HttpError(404, 'Трек не найден');
+    const version = new URL(req.url, 'http://localhost').searchParams.get('v');
+    if (version && version !== row.file.split('.')[0]) throw new HttpError(404, 'Запись изменилась');
     const filePath = path.join(uploadsDir, row.file);
     const { size } = fs.statSync(filePath);
     const base = { 'Content-Type': row.mime, 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff',
@@ -356,14 +398,14 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   const loadRecoInputs = (me, url) => {
     const since = Date.now() - 180 * 24 * 3600 * 1000;
     const tracks = q(`SELECT t.id, t.user_id, t.title, t.tags, t.explicit, t.features, t.created_at, u.username AS artist
-                      FROM tracks t JOIN users u ON u.id = t.user_id`).all()
-      .map((r) => ({ ...r, tags: decodeTags(r.tags), explicit: Boolean(r.explicit), features: sanitizeFeatures(r.features) }));
+                      FROM catalog t JOIN users u ON u.id = t.user_id`).all()
+      .map((r) => ({ ...r, tags: decodeTags(r.tags), explicit: Boolean(r.explicit), features: sanitizeFeatures(r.features, { includeWaveform: false }) }));
     const stats = new Map();
     for (const r of q(`SELECT track_id, SUM(type = 'play') AS plays, SUM(type = 'complete') AS completes,
                        SUM(type = 'skip') AS skips FROM events GROUP BY track_id`).all()) {
       stats.set(r.track_id, { plays: r.plays, completes: r.completes, skips: r.skips, likes: 0 });
     }
-    const allLikes = q('SELECT user_id, track_id FROM reactions WHERE value = 1').all();
+    const allLikes = q('SELECT user_id, track_id FROM reactions WHERE value = 1 AND track_id IN (SELECT id FROM catalog)').all();
     for (const l of allLikes) {
       const s = stats.get(l.track_id) ?? { plays: 0, completes: 0, skips: 0, likes: 0 };
       s.likes += 1;
@@ -371,12 +413,13 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
     }
     return {
       userId: me.id,
+      includeOwn: true,
       tracks,
-      events: q('SELECT track_id, type, position, duration, created_at FROM events WHERE user_id = ? AND created_at > ?').all(me.id, since),
+      events: q('SELECT track_id, type, position, duration, created_at FROM events WHERE user_id = ? AND created_at > ? AND track_id IN (SELECT id FROM catalog)').all(me.id, since),
       // оценки «забытых» треков не учитываются, пока человек не оценит трек заново
       reactions: q(`SELECT r.track_id, r.value, r.created_at FROM reactions r
                     LEFT JOIN taste_forgotten f ON f.user_id = r.user_id AND f.track_id = r.track_id
-                    WHERE r.user_id = ? AND (f.created_at IS NULL OR r.created_at > f.created_at)`).all(me.id),
+                    WHERE r.user_id = ? AND r.track_id IN (SELECT id FROM catalog) AND (f.created_at IS NULL OR r.created_at > f.created_at)`).all(me.id),
       allLikes,
       stats,
       follows: new Set(q('SELECT artist_id FROM follows WHERE follower_id = ?').all(me.id).map((r) => r.artist_id)),
@@ -397,6 +440,16 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
     send(res, 200, hydrate(me, recommend({ ...loadRecoInputs(me, url), count })));
   });
 
+  route('GET', '/api/wave/mix', async (req, res, _p, url) => {
+    const me = requireUser(req);
+    const count = Math.min(20, Math.max(1, Math.trunc(Number(url.searchParams.get('count'))) || 8));
+    const requested = Number(url.searchParams.get('anchor'));
+    const anchor = Number.isSafeInteger(requested) && requested > 0 ? requested : null;
+    const inputs = loadRecoInputs(me, url);
+    if (anchor) inputs.exclude.add(anchor);
+    send(res, 200, hydrate(me, mixWave({ ...inputs, count, anchor })), { 'Cache-Control': 'no-store' });
+  });
+
   // Волна-мост: от одного тега к другому
   route('GET', '/api/wave/bridge', async (req, res, _p, url) => {
     const me = requireUser(req);
@@ -409,7 +462,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
 
   route('GET', '/api/tags', async (req, res) => {
     const counts = new Map();
-    for (const r of q('SELECT tags FROM tracks').all()) {
+    for (const r of q('SELECT tags FROM catalog').all()) {
       for (const t of decodeTags(r.tags)) counts.set(t, (counts.get(t) ?? 0) + 1);
     }
     send(res, 200, { tags: [...counts].sort((a, b) => b[1] - a[1]).map(([tag, count]) => ({ tag, count })) });
@@ -420,7 +473,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   route('POST', '/api/tracks/:id/listen', async (req, res, p) => {
     const me = requireUser(req);
     const id = Number(p.id);
-    const row = q('SELECT duration FROM tracks WHERE id = ?').get(id);
+    const row = q('SELECT duration FROM catalog WHERE id = ?').get(id);
     if (!row) throw new HttpError(404, 'Трек не найден');
     if (getSettings(me.id).private_mode) return send(res, 202, { ok: true, stored: false });
     const body = await readJson(req);
@@ -506,6 +559,8 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
     if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) throw new HttpError(403, 'Запрещено');
     if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(PUBLIC_DIR, 'index.html');
     const ext = path.extname(file);
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-src https://w.soundcloud.com; media-src 'self' blob:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     res.writeHead(200, {
       'Content-Type': STATIC_TYPES[ext] ?? 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
@@ -517,11 +572,22 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
   };
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
+    let url;
     try {
+      res.setHeader('Cache-Control', 'no-store');
+      try { url = new URL(req.url, 'http://localhost'); }
+      catch { throw new HttpError(400, 'Некорректный адрес'); }
+      if (!url.pathname.startsWith('/api/soundcloud/') && !['GET', 'HEAD'].includes(req.method) && req.headers.origin &&
+          req.headers.origin !== (isHttps(req) ? 'https://' : 'http://') + req.headers.host) {
+        throw new HttpError(403, 'Запрос не со страницы NEYAMI.');
+      }
       if (!url.pathname.startsWith('/api/')) {
         if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Метод не поддерживается');
         return serveStatic(req, res, url.pathname);
+      }
+      if (url.pathname.startsWith(DESKTOP_SC)) {
+        if (!desktopBroker) throw new HttpError(503, 'Сервер подключения настольного NEYAMI не настроен.');
+        return await desktopBroker.handle(req, res, url, readJson, send);
       }
       for (const r of routes) {
         const m = r.method === req.method && r.re.exec(url.pathname);
@@ -532,11 +598,13 @@ export function createApp({ dataDir = path.join(ROOT, 'data') } = {}) {
       }
       throw new HttpError(404, 'Не найдено');
     } catch (err) {
-      if (!(err instanceof HttpError)) console.error(err);
-      if (!res.headersSent) send(res, err.status ?? 500, { error: err instanceof HttpError ? err.message : 'Внутренняя ошибка' });
+      const known = err instanceof HttpError || err instanceof SoundCloudError;
+      if (!known) console.error(err);
+      if (!res.headersSent) send(res, err.status ?? 500, { error: known ? err.message : 'Внутренняя ошибка' },
+        url?.pathname.startsWith('/api/soundcloud/') ? soundCloudHeaders() : {});
       else res.destroy();
     }
   });
-  server.on('close', () => db.close());
+  server.on('close', () => { desktopBroker?.close(); soundCloud.close(); db.close(); });
   return server;
 }

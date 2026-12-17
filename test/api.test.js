@@ -160,3 +160,27 @@ test('«забыть трек» убирает его из вкуса, но ла
   await u(`/api/tracks/${id}/react`, { method: 'POST', json: { value: 1 } });
   assert.ok((await u('/api/taste')).data.profile.topTags.some(([t]) => t === 'forgettag'), 'новая оценка учитывается');
 });
+
+test('персональный микс требует свою сессию и не отдаёт повтор после дозагрузки', async () => {
+  const listenerA = client(), listenerB = client(), artist = client();
+  assert.equal((await client()('/api/wave/mix')).status, 401);
+  for (const [c, username] of [[listenerA, 'mixfan1'], [listenerB, 'mixfan2'], [artist, 'mixartist']]) {
+    assert.equal((await c('/api/register', { method: 'POST', json: { username, password: 'password1' } })).status, 200);
+  }
+  const ids = [];
+  for (const title of ['Mix A', 'Mix B']) {
+    const up = await artist('/api/tracks?title=' + encodeURIComponent(title) + '&tags=mix&duration=30', {
+      method: 'POST', body: fakeAudio, headers: { 'content-type': 'audio/mpeg' },
+    });
+    ids.push(up.data.track.id);
+  }
+  await listenerA('/api/tracks/'+ids[0]+'/react', { method: 'POST', json: { value: 1 } });
+  await listenerB('/api/tracks/'+ids[1]+'/react', { method: 'POST', json: { value: 1 } });
+  const a = await listenerA('/api/wave/mix?count=1');
+  const b = await listenerB('/api/wave/mix?count=1');
+  assert.equal(a.data.items[0].track.id, ids[0]);
+  assert.equal(b.data.items[0].track.id, ids[1]);
+  assert.equal(a.headers.get('cache-control'), 'no-store');
+  const x = await listenerA('/api/wave/mix?count=10&exclude='+ids[0]+'&anchor='+ids[1]);
+  assert.ok(x.data.items.every((it) => !ids.includes(it.track.id)));
+});

@@ -1,39 +1,40 @@
-// Service worker NEYAMI: оболочка приложения работает без сети, музыка и API — всегда из сети.
-// Стратегия «сначала сеть»: обновления видны сразу, кэш — только запасной вариант.
-const CACHE = 'neyami-shell-v1';
+import { AUDIO } from './offline.js';
+import { partial } from './ranges.js';
+
+const CACHE = 'neyami-shell-v5';
 const SHELL = [
-  '/', '/app.js', '/style.css', '/audio-features.js', '/manifest.webmanifest',
+  '/', '/app.js', '/style.css', '/audio-features.js', '/crossfade.js', '/icons.js', '/manifest.webmanifest',
   '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',
+  '/offline.js', '/ranges.js', '/cloud.js', '/soundcloud-privacy.html',
 ];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+self.addEventListener('activate', event => {
+  event.waitUntil(caches.keys().then(keys => Promise.all(keys
+    .filter(k => k.startsWith('neyami-shell-') && k !== CACHE).map(k => caches.delete(k))))
+    .then(() => self.clients.claim()));
 });
-
-self.addEventListener('fetch', (event) => {
+self.addEventListener('fetch', event => {
   const req = event.request;
   const url = new URL(req.url);
-  // API, стрим и чужие адреса не трогаем: аудио идёт Range-запросами, кэшировать его здесь нельзя
-  if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (/^\/api\/tracks\/\d+\/stream$/.test(url.pathname) && url.searchParams.has('v')) {
+    event.respondWith((async () => {
+      const match = await caches.match(req.url, { cacheName: AUDIO });
+      return match ? partial(match, req.headers.get('range')) : fetch(req);
+    })());
+    return;
+  }
+  if (!SHELL.includes(url.pathname) || url.search) return;
   event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
     try {
       const res = await fetch(req);
-      if (res.ok) {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(req.mode === 'navigate' ? '/' : req, copy));
-      }
+      if (res.ok) await cache.put(req, res.clone()).catch(() => {});
       return res;
     } catch {
-      const cached = await caches.match(req.mode === 'navigate' ? '/' : req);
-      return cached ?? new Response('Нет сети', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+      return (await cache.match(req)) ?? new Response('Нет сети', { status: 503 });
     }
   })());
 });

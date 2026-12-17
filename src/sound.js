@@ -8,7 +8,7 @@ const KEYS = ['energy', 'percussive', 'brightness', 'dynamics'];
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
 /** Проверяет и нормализует признаки (из запроса клиента или БД). */
-export function sanitizeFeatures(raw) {
+export function sanitizeFeatures(raw, { includeWaveform = true } = {}) {
   let f = raw;
   if (typeof f === 'string') {
     try { f = JSON.parse(f); } catch { return null; }
@@ -21,6 +21,10 @@ export function sanitizeFeatures(raw) {
     const v = Number(f[k]);
     if (!Number.isFinite(v)) return null;
     out[k] = clamp(v, 0, 1);
+  }
+  if (includeWaveform && Array.isArray(f.waveform) && f.waveform.length === 96 &&
+      f.waveform.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1)) {
+    out.waveform = f.waveform.slice();
   }
   return out;
 }

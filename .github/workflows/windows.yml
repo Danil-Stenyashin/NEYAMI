@@ -1,5 +1,5 @@
 # Сборка установщика NEYAMI для Windows и проверка на настоящей Windows:
-# установить → запустить → убедиться, что окно открылось, каталог на месте и звук играет.
+# установить → запустить → убедиться, что окно открылось, пустой каталог и доступен SoundCloud.
 name: Windows-приложение
 
 on:
@@ -7,6 +7,7 @@ on:
     branches: ['**']
     tags: ['v*']
     paths:
+      - 'test/**'
       - 'desktop/**'
       - 'src/**'
       - 'public/**'
@@ -48,7 +49,7 @@ jobs:
           $setup = Get-ChildItem dist\NEYAMI-Setup-*.exe | Select-Object -First 1
           Write-Host ("Установщик: {0}, {1:N0} МБ" -f $setup.Name, ($setup.Length / 1MB))
 
-          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          Start-Process $setup.FullName -WindowStyle Hidden -ArgumentList '/S' -Wait
           Start-Sleep -Seconds 3
           Get-Process NEYAMI -ErrorAction SilentlyContinue | Stop-Process -Force
           $app = Join-Path $env:LOCALAPPDATA 'Programs\NEYAMI\NEYAMI.exe'
@@ -58,7 +59,7 @@ jobs:
           Write-Host "Ярлык на рабочем столе: $(Test-Path $lnk)"
 
           $env:NEYAMI_SMOKE = Join-Path $env:RUNNER_TEMP 'neyami-window.png'
-          $p = Start-Process $app -PassThru
+          $p = Start-Process $app -WindowStyle Hidden -PassThru
           $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
           if (-not $p.HasExited) { $p | Stop-Process -Force; throw 'Приложение не завершило самопроверку за 2 минуты' }
           if (-not (Test-Path $env:NEYAMI_SMOKE)) { throw 'Окно приложения не открылось (нет снимка)' }
@@ -67,7 +68,7 @@ jobs:
           Write-Host '--- Отчёт самопроверки ---'
           $report | Format-List | Out-String | Write-Host
           if ($report.brand -ne 'neyami') { throw 'Интерфейс не отрисовался' }
-          if ($report.tracks -lt 20) { throw 'Демо-каталог не создан' }
+          if ($report.tracks -ne 0 -or !$report.ready -or !$report.sources) { throw 'Ошибка первого запуска' }
 
           $db = Join-Path $env:APPDATA 'NEYAMI\data\neyami.db'
           Write-Host ("База данных: {0}, {1:N0} КБ" -f $db, ((Get-Item $db).Length / 1KB))
@@ -87,8 +88,32 @@ jobs:
           path: dist/neyami-window.png
           retention-days: 30
 
-      - name: Выложить в Releases (при теге v*)
+      - name: Подготовить файлы выпуска
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw 'Версия не совпадает с тегом' }
+          Copy-Item -LiteralPath "dist/NEYAMI-Setup-$version.exe" -Destination dist/NEYAMI-Setup.exe
+          git archive -o dist/NEYAMI-Web.zip --prefix=NEYAMI/ HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать ZIP' }
+          Get-FileHash dist/NEYAMI-Setup.exe,dist/NEYAMI-Web.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Опубликовать выпуск
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/NEYAMI-Setup-*.exe
+          fail_on_unmatched_files: true
+          name: NEYAMI ${{ github.ref_name }}
+          body: |
+            **Windows x64** · Скачайте NEYAMI-Setup.exe и откройте его. Node.js уже внутри. Установщик без цифровой подписи.
+            **Браузер** · Распакуйте NEYAMI-Web.zip, установите Node.js 24 LTS и запустите NEYAMI.cmd или npm start.
+
+            Открывайте публичные ссылки SoundCloud или добавьте свою музыку. Для личных плейлистов и лайков нужны [настройки SoundCloud](https://github.com/Danil-Stenyashin/NEYAMI/blob/main/README-SOUNDCLOUD.md).
+            DJ-переходы, сохранение на устройстве и персональная волна доступны для треков из библиотеки NEYAMI.
+          files: |
+            dist/NEYAMI-Setup.exe
+            dist/NEYAMI-Web.zip
+            dist/SHA256SUMS.txt

@@ -10,11 +10,6 @@ if errorlevel 1 goto nonode
 node scripts\check-node.js
 if errorlevel 1 goto fail
 
-if not exist "data\neyami.db" (
-  echo Первый запуск: создаю демо-каталог, это займёт несколько секунд...
-  node --disable-warning=ExperimentalWarning scripts\seed.js
-  if errorlevel 1 goto fail
-)
 
 node --disable-warning=ExperimentalWarning src\main.js --open
 goto end

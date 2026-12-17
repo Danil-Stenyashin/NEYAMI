@@ -100,7 +100,7 @@ export function seedDemo({ dataDir }) {
       const tags = [...new Set([...a.tags, ...extra])];
       const explicit = tags.includes('explicit') ? 1 : 0;
       const age = Math.floor(rand() * 40) * 24 * 3600 * 1000;
-      const id = Number(insTrack.run(uid, title, 'Синтезированный демо-трек.', encodeTags(tags.filter((t) => t !== 'explicit')),
+      const id = Number(insTrack.run(uid, title, 'Тестовая запись для проверки воспроизведения.', encodeTags(tags.filter((t) => t !== 'explicit')),
         explicit, file, buf.length, DUR, dropAt, JSON.stringify(features), now - age).lastInsertRowid);
       tracks.push({ id, tags, dropAt, artist: a.name, features });
     });

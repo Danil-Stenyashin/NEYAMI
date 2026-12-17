@@ -24,14 +24,16 @@
       <a class="brand logo" href="#/wave"><img src="/icons/icon.svg" alt=""><span>neyami</span></a>
       <form id="search" class="search" role="search">
         <span data-icon="search" data-size="16"></span>
-        <input name="q" type="search" placeholder="Поиск" aria-label="Поиск треков, артистов и тегов">
+        <input name="q" type="search" placeholder="Поиск или ссылка" aria-label="Поиск треков, артистов и тегов">
       </form>
       <nav>
         <a href="#/wave" data-nav="wave"><span data-icon="wave"></span>Моя волна</a>
+        <a href="#/sources" data-nav="sources"><span data-icon="headphones"></span>SoundCloud</a>
         <a href="#/quick" data-nav="quick"><span data-icon="zap"></span>Быстрый поиск</a>
         <a href="#/new" data-nav="new"><span data-icon="clock"></span>Новое</a>
         <a href="#/following" data-nav="following"><span data-icon="users"></span>Подписки</a>
         <a href="#/likes" data-nav="likes"><span data-icon="heart"></span>Мне нравится</a>
+        <a href="#/saved" data-nav="saved"><span data-icon="download"></span>На устройстве</a>
         <a href="#/taste" data-nav="taste"><span data-icon="compass"></span>Мой вкус</a>
         <a href="#/upload" data-nav="upload"><span data-icon="upload"></span>Загрузить</a>
       </nav>
@@ -40,7 +42,7 @@
 
     <div class="main">
       <div id="offline" class="offline hidden">
-        Нет связи с сервером NEYAMI. Проверьте, что он запущен на компьютере и телефон в той же Wi-Fi сети. Переподключаюсь…
+        Нет связи с сервером. <a href="#/saved">Открыть сохранённую музыку</a>
       </div>
       <main id="view"></main>
     </div>
@@ -67,10 +69,12 @@
       <span id="p-dur">0:00</span>
     </div>
     <div class="p-reasons" id="p-reasons"></div>
+    <span id="p-mix" class="p-mix hidden" role="status">Плавный переход</span>
   </footer>
 
   <audio id="audio" preload="auto"></audio>
-  <div id="toast" class="toast"></div>
+  <audio id="audio-next" preload="none"></audio>
+  <div id="toast" role="status" class="toast"></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

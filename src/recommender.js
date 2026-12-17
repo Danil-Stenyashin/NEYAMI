@@ -17,7 +17,8 @@
  * Модуль чистый (без БД и I/O) — его легко тестировать и потом вынести в отдельный сервис.
  */
 
-import { soundSimilarity, centroid, lerpSound, describeSound } from './sound.js';
+import { fitPreference } from './preference.js';
+import { soundSimilarity, centroid, lerpSound, describeSound, tempoDistance } from './sound.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -187,7 +188,7 @@ export function applyTagOverrides(tagProfile, overrides = new Map()) {
 export function buildContext({
   userId, tracks, events = [], reactions = [], allLikes = [], stats = new Map(),
   follows = new Set(), settings = {}, tagOverrides = new Map(), exclude = new Set(), now = Date.now(),
-  tzOffset = 0,
+  tzOffset = 0, includeOwn = false,
 }) {
   const trackById = new Map(tracks.map((t) => [t.id, t]));
   const { signal, heard } = buildUserSignals({ events, reactions, now });
@@ -225,7 +226,7 @@ export function buildContext({
 
   return {
     userId, tracks, trackById, signal, heard, profile, sound, context, co, likeCount, seeds, popRaw, maxPop, stats, follows,
-    exclude, now, tagOverrides,
+    exclude, now, tagOverrides, includeOwn, model: fitPreference(signal, trackById),
     disliked: new Set(reactions.filter((r) => r.value < 0).map((r) => r.track_id)),
     blockedTags: new Set([...tagOverrides].filter(([, a]) => a === 'block').map(([t]) => t)),
     boostedTags: new Set([...tagOverrides].filter(([, a]) => a === 'boost').map(([t]) => t)),
@@ -239,7 +240,7 @@ export function buildContext({
 
 /** Оценивает один трек. Возвращает null, если трек нельзя предлагать. */
 export function scoreTrack(t, ctx, rng = Math.random) {
-  if (t.user_id === ctx.userId || ctx.exclude.has(t.id) || ctx.disliked.has(t.id)) return null;
+  if ((!ctx.includeOwn && t.user_id === ctx.userId) || ctx.exclude.has(t.id) || ctx.disliked.has(t.id)) return null;
   if (ctx.hideExplicit && t.explicit) return null;
   if (t.tags.some((tag) => ctx.blockedTags.has(tag))) return null;
 
@@ -283,7 +284,8 @@ export function scoreTrack(t, ctx, rng = Math.random) {
   parts.artist = profile.artists.get(t.user_id) ?? 0;
   parts.follow = ctx.follows.has(t.user_id) ? 0.35 : 0;
 
-  let score = ctx.confidence * (1.0 * parts.tags + 0.7 * parts.sound + 0.9 * parts.collab + 0.5 * parts.artist) + parts.follow;
+  parts.learned = ctx.model?.predict(t.features) ?? 0;
+  let score = ctx.confidence * (.45 * parts.learned + 1.0 * parts.tags + 0.7 * parts.sound + 0.9 * parts.collab + 0.5 * parts.artist) + parts.follow;
 
   // 4. Качество (байесовская «дослушиваемость») и популярность
   const quality =
@@ -343,7 +345,7 @@ export function describeProfile(ctx) {
   const entries = [...ctx.profile.tags];
   const ctxTags = [...ctx.context.tags].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 5);
   return {
-    confidence: ctx.confidence,
+    confidence: ctx.confidence, modelSamples: ctx.model?.samples ?? 0,
     sound: ctx.sound.like ? { ...ctx.sound.like, text: describeSound(ctx.sound.like) } : null,
     context: {
       slot: slotName(ctx.context.target.hour),
@@ -380,6 +382,56 @@ export function recommend(params) {
     })),
     profile: describeProfile(ctx),
   };
+}
+
+/**
+ * Автомикс: собственные оценки пользователя задают вкус, а ранее выбранный
+ * трек задаёт соседство. Ручки волны, блоки тегов и 18+ остаются в силе.
+ * Нет изменения темпа, детекции фаз или обещания ML-битмэтчинга.
+ */
+export function mixWave(params) {
+  const { count = 8, anchor = null } = params;
+  const ctx = buildContext({ ...params, events: [], allLikes: [], settings: { ...params.settings, context: 0 } });
+  const eligible = params.tracks.map((t) => scoreTrack(t, ctx, () => .5)).filter(Boolean);
+  eligible.sort((a, b) => b.score - a.score || a.track.id - b.track.id);
+  const ownLikes = new Map((params.reactions ?? []).filter((r) => r.value > 0).map((r) => [r.track_id, r.created_at]));
+  const pool = eligible.slice(0, Math.max(count * 8, 48));
+  // Любимый недавний трек может начать микс даже если его нет среди top-N рекомендаций.
+  let start = null;
+  if (!anchor) {
+    for (const c of eligible) {
+      if (ownLikes.has(c.track.id) && (!start || ownLikes.get(c.track.id) > ownLikes.get(start.track.id))) start = c;
+    }
+  }
+  let prev = ctx.trackById.get(anchor) ?? null;
+  const result = [];
+  const perArtist = new Map();
+  if (prev) perArtist.set(prev.user_id, 1);
+  function add(c, reason) {
+    const { track: t } = c;
+    const i = pool.findIndex((x) => x.track.id === t.id);
+    if (i !== -1) pool.splice(i, 1);
+    result.push({ track: t, score: Math.round(c.score * 1000) / 1000, reasons: [...new Set([reason, ...explain(c, ctx)].filter(Boolean))] });
+    perArtist.set(t.user_id, (perArtist.get(t.user_id) ?? 0) + 1);
+    prev = t;
+  }
+  if (start) add(start, 'из ваших лайков');
+  while (result.length < count && pool.length) {
+    const hasAlt = prev && pool.some((c) => c.track.user_id !== prev.user_id);
+    let pick = null; let best = -Infinity;
+    for (const c of pool) {
+      if (hasAlt && c.track.user_id === prev.user_id) continue;
+      const a = prev?.features; const b = c.track.features;
+      const adjacent = a && b ? .75 * soundSimilarity(a, b) - .50 * Math.abs(a.energy - b.energy) : 0;
+      const value = c.score + adjacent - .20 * (perArtist.get(c.track.user_id) ?? 0);
+      if (value > best) { best = value; pick = c; }
+    }
+    const a = prev?.features; const b = pick.track.features;
+    const reason = a && b && a.bpm && b.bpm && tempoDistance(a.bpm, b.bpm) < .24 && Math.abs(a.energy - b.energy) < .25
+      ? 'близко к предыдущему по темпу и энергии' : ownLikes.has(pick.track.id) ? 'из ваших лайков' : null;
+    add(pick, reason);
+  }
+  return { items: result, profile: describeProfile(ctx) };
 }
 
 /** Сходство тегов по совместной встречаемости в каталоге (косинус). */
@@ -483,6 +535,7 @@ function explain(c, ctx) {
     const when = `${slotName(ctx.context.target.hour)}${ctx.context.target.weekend ? ' в выходные' : ''}`;
     reasons.push(`Вы часто слушаете такое ${when}`);
   }
+  if (parts.learned > .35) reasons.push('По звучанию ближе к вашим любимым трекам, чем к пропущенным');
   if (parts.sound > 0.45 && t.features) {
     reasons.push(`Звучит в вашем духе: ${describeSound(t.features)}`);
   }
