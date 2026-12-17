@@ -1,5 +1,6 @@
 // Тонкие линейные иконки NEYAMI (24×24, цвет берётся из текста).
 const P = {
+  back: '<path d="M20 12H4m7-7-7 7 7 7"/>',
   download: '<path d="M12 4v11m-4-4 4 4 4-4M5 17v3h14v-3"/>',
   check: '<path d="m5 12 4 4L19 6"/>',
   wave: '<path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/>',

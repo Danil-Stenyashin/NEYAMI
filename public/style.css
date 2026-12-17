@@ -392,3 +392,13 @@ button:disabled { opacity: .6; cursor: wait; }
   .player { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .cloud-search input[type=text] { min-width: 0; }
 }
+
+.back { position: absolute; top: 21px; right: 12px; }
+.back:disabled { visibility: hidden; }
+.cloud-search[hidden] { display: none; }
+.cloud-player > button { margin: 4px; }
+.tuning audio { max-width: 100%; }
+@media (max-width: 760px) {
+  .back { position: static; flex: none; }
+  .back:disabled { display: none; }
+}

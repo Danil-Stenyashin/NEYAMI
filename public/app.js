@@ -1,6 +1,6 @@
 // NEYAMI — клиент. Hash-роутинг и два локальных медиаканала для перехода.
 import { extractFeatures } from './audio-features.js';
-import { mountCloud, permalink } from './cloud.js';
+import { mountCloud, permalink, localSearch } from './cloud.js';
 import { saved, savedTracks, toggleSaved, stream } from './offline.js';
 import { transitions, remainingFade, rampGains, canControlDeckVolume } from './crossfade.js';
 import { icon, hydrateIcons } from './icons.js';
@@ -163,6 +163,7 @@ function selectCurrent(item, { startAt = 0, preview = false, uninterrupted = fal
 }
 function playTrack(item, { startAt = 0, preview = false } = {}) {
   $('.cloud-player')?.replaceChildren();
+  $('#view audio')?.pause();
   cancelMix();
   leaveCurrent();
   unlocking = false;
@@ -749,7 +750,20 @@ const routes = {
   following: () => requireLogin() && renderList('Новое от подписок', '/api/tracks?feed=following'),
   likes: () => requireLogin() && renderList('Мне нравится', '/api/likes', { mix: true }),
   tag: (tag) => renderList(`#${tag}`, `/api/tracks?tag=${encodeURIComponent(tag)}`),
-  search: (q) => renderList(`Поиск: ${q}`, `/api/tracks?q=${encodeURIComponent(q)}`),
+  search: async q => {
+    await renderList(`Поиск: ${q}`, `/api/tracks?q=${encodeURIComponent(q)}`);
+    if (!localSearch || !location.hash.startsWith('#/search/')) return;
+    const block = document.createElement('section');
+    view.append(block);
+    block.innerHTML = '<h2>SoundCloud</h2>';
+    const cloud = document.createElement('div');
+    block.append(cloud);
+    const open = mountCloud(cloud, { connected: false, importTrack, beforeOpen: pauseForCloud,
+      search: term => publicResults(cloud, term, open) });
+    cloud.querySelector('form').hidden = true;
+    cloud.querySelector('.hint').hidden = true;
+    void publicResults(cloud, q, open);
+  },
   u: renderProfile,
   upload: renderUpload,
   sources: renderSources,
@@ -761,11 +775,30 @@ const routes = {
 function requireLogin() {
   if (state.me) return true;
   returnRoute = location.hash;
-  location.hash = '#/login';
+  lastPage = null;
+  location.replace('#/login');
   return false;
 }
 
+let lastPage = null;
+const trail = [];
+const back = $('#back');
+back.onclick = () => {
+  const target = trail.pop() || '#/wave';
+  lastPage = target;
+  location.replace(target);
+};
 async function router() {
+  const here = location.hash.split('?')[0] || '#/wave';
+  if (lastPage && lastPage !== here && lastPage !== '#/login') {
+    if (trail.at(-1) === here) trail.pop();
+    else trail.push(lastPage);
+    if (trail.length > 50) trail.shift();
+  }
+  if (trail.at(-1) === here) trail.pop();
+  lastPage = here;
+  back.disabled = !trail.length && here === '#/wave';
+  window.scrollTo(0, 0);
   const [name, ...rest] = (location.hash.replace(/^#\/?/, '').split('?')[0] || 'wave').split('/');
   let arg;
   try { arg = decodeURIComponent(rest.join('/')); } catch { arg = ''; }
@@ -790,10 +823,32 @@ async function renderSaved() {
 }
 
 async function renderList(title, url, { mix = false } = {}) {
+  const route = location.hash;
   const { tracks } = await api(url);
+  if (route !== location.hash) return;
   view.innerHTML = `<h1>${esc(title)}</h1>${mix && tracks.length ? '<button id="likes-mix" class="wave-mix">Микс из лайков</button>' : ''}<div id="list"></div>`;
   if ($('#likes-mix')) $('#likes-mix').onclick = () => startWave('mix');
-  renderTrackList($('#list'), tracks.map((track) => ({ track })));
+  if (tracks.length || !url.includes('?q=')) renderTrackList($('#list'), tracks.map((track) => ({ track })));
+  if (url === '/api/tracks') {
+    const { files, links } = await api('/api/legacy');
+    if (location.hash !== route || !(files.length || links.length)) return;
+    const details = document.createElement('details');
+    details.className = 'tuning';
+    details.innerHTML = `<summary>Архив прежней версии · ${files.length + links.length}</summary>
+      <audio controls hidden></audio>
+      ${files.map(f => `<p><button class="ghost" data-old="${f.id}">${icon('play')} ${esc(f.title)}</button></p>`).join('')}
+      ${links.map(f => `<p><a target="_blank" rel="noopener noreferrer" href="${esc(f.source_url)}">${esc(f.title)} ↗</a></p>`).join('')}`;
+    const old = details.querySelector('audio');
+    old.onplay = pauseForCloud;
+    details.onclick = e => {
+      const btn = e.target.closest('[data-old]');
+      if (!btn) return;
+      old.hidden = false;
+      old.src = '/api/legacy/' + btn.dataset.old;
+      old.play().catch(() => toast('Файл недоступен'));
+    };
+    view.append(details);
+  }
 }
 
 // ---------- Внешние источники: отдельный экран, не локальный каталог ----------
@@ -808,6 +863,55 @@ const scOutcomes = {
   expired: 'Попытка подключения устарела. Начните заново.',
   unavailable: 'Не удалось подключиться к SoundCloud. Попробуйте позже.',
 };
+function pauseForCloud() { cancelMix(); audio.pause(); }
+
+async function publicResults(root, q, open) {
+  const box = root.querySelector('#sc-results');
+  const results = document.createElement('div');
+  results.className = 'sc-section';
+  results.textContent = 'Ищу в SoundCloud…';
+  box.replaceChildren(results);
+  try {
+    const { items } = await api('/api/local-sc/search', { method: 'POST', body: { q } });
+    if (!results.isConnected) return;
+    results.innerHTML = items.length ? `<ul class="sc-list">${items.map((x, i) => `<li>
+      <a href="${esc(x.link)}" target="_blank" rel="noopener noreferrer">${esc(x.title)}</a>
+      <button class="icon-btn" data-result="${i}" title="Открыть в плеере">${icon('play')}</button>
+      <span class="muted">${esc(x.artist)} · SoundCloud</span></li>`).join('')}</ul>` : 'Ничего не найдено';
+    results.onclick = e => {
+      const btn = e.target.closest('[data-result]');
+      if (btn) { const song = items[btn.dataset.result]; open(song.link, song.title); }
+    };
+  } catch (e) {
+    results.innerHTML = `${esc(e.message)} <a href="https://soundcloud.com/search/sounds?q=${encodeURIComponent(q)}" target="_blank" rel="noopener noreferrer">Искать на сайте ↗</a>`;
+  }
+}
+
+async function importTrack(link, title, button) {
+  if (!state.me) { cloudLink = link; returnRoute = '#/sources'; location.hash = '#/login'; return; }
+  if (!confirm('Добавить трек в общую библиотеку NEYAMI? Подтвердите, что у вас есть права на скачивание, размещение и обработку этой записи.')) return;
+  const user = state.me;
+  button.disabled = true;
+  button.textContent = 'Загружаю…';
+  try {
+    const r = await fetch('/api/local-sc/download', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ link, authorized: true }) });
+    if (!r.ok) throw new Error((await r.json()).error || 'Ошибка загрузки');
+    const blob = await r.blob();
+    const meta = await analyzeAudio(blob).catch(() => null);
+    if (!meta?.duration) throw new Error('Браузер не смог прочитать аудиофайл');
+    if (state.me !== user || !button.isConnected) return;
+    const params = new URLSearchParams({ title, description: link, duration: meta.duration, peak: meta.peak });
+    if (meta.features) params.set('features', JSON.stringify(meta.features));
+    const uploaded = await fetch('/api/tracks?' + params, { method: 'POST', body: blob });
+    const data = await uploaded.json();
+    if (!uploaded.ok) throw new Error(data.error);
+    button.textContent = 'В библиотеке';
+    if (offlineReady) await toggleSaved(data.track).catch(() => toast('Трек добавлен, кеш недоступен'));
+    state.profile = null;
+  } catch (e) { button.disabled = false; button.textContent = 'Повторить'; toast(e.message); }
+}
+
 async function renderSources() {
   const page = document.createElement('section');
   view.replaceChildren(page);
@@ -855,8 +959,8 @@ async function renderSources() {
   const openWidget = setupCloud(sc.connected);
   function setupCloud(connected) {
     const open = mountCloud(page.querySelector('#cloud'), {
-      connected, search: term => refreshLists(term),
-      beforeOpen() { cancelMix(); audio.pause(); },
+      connected, importTrack, search: term => connected ? refreshLists(term) : publicResults(page.querySelector('#cloud'), term, open),
+      beforeOpen: pauseForCloud,
     });
     if (cloudLink) { open(cloudLink); cloudLink = null; }
     return open;
@@ -965,7 +1069,7 @@ async function renderSources() {
                 listen.title = 'Открыть в плеере SoundCloud';
                 listen.className = 'icon-btn';
                 listen.innerHTML = icon('play');
-                listen.onclick = () => openWidget(u.href);
+                listen.onclick = () => openWidget(u.href, x.title);
                 li.append(listen);
               }
             } else {
@@ -1570,7 +1674,7 @@ function renderLogin() {
       state.me = user;
       state.settings = null;
       renderAccount();
-      location.hash = returnRoute || '#/wave';
+      location.replace(returnRoute || '#/wave');
       returnRoute = null;
     } catch (err) { errBox.textContent = err.message; }
     finally {
@@ -1596,6 +1700,8 @@ function renderAccount() {
     await window.neyamiDesktopSoundCloud?.reset().catch(() => {});
     try { await api('/api/logout', { method: 'POST' }); }
     catch { toast('Нет связи. Выход не завершён.'); return; }
+    trail.length = 0;
+    lastPage = null;
     clearTimeout(settingsTimer);
     pendingSettings = {};
     returnRoute = null;

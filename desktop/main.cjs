@@ -84,6 +84,7 @@ const phoneUrl = () => {
 
 async function start() {
   const dataDir = path.join(app.getPath('userData'), 'data');
+  const { createDownloader } = await import('../src/ytdlp.js');
   const { readConfig } = await import('../src/config.js');
   const { createSoundCloud, readSoundCloudEnv } = await import('../src/soundcloud.js');
   const config = readConfig(path.join(app.isPackaged ? app.getPath('userData') : ROOT, '.env'));
@@ -93,7 +94,8 @@ async function start() {
   const { createApp } = await import(pathToFileURL(path.join(ROOT, 'src', 'server.js')).href);
   port = previewDir ? previewPort : await findPort();
   const embedded = soundCloud.origin === 'http://127.0.0.1:' + port;
-  server = createApp({ dataDir, soundCloud, desktopBrokerEnabled: embedded });
+  server = createApp({ dataDir, soundCloud, desktopBrokerEnabled: embedded,
+    downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined) });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, lan ? undefined : '127.0.0.1', () => { port = server.address().port; resolve(); });

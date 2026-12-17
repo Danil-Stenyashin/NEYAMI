@@ -111,6 +111,7 @@ jobs:
             **Windows x64** · Скачайте NEYAMI-Setup.exe и откройте его. Node.js уже внутри. Установщик без цифровой подписи.
             **Браузер** · Распакуйте NEYAMI-Web.zip, установите Node.js 24 LTS и запустите NEYAMI.cmd или npm start.
 
+            Локальный поиск и импорт своей музыки из SoundCloud требуют отдельно установленного [yt-dlp](https://github.com/yt-dlp/yt-dlp).
             Открывайте публичные ссылки SoundCloud или добавьте свою музыку. Для личных плейлистов и лайков нужны [настройки SoundCloud](https://github.com/Danil-Stenyashin/NEYAMI/blob/main/README-SOUNDCLOUD.md).
             DJ-переходы, сохранение на устройстве и персональная волна доступны для треков из библиотеки NEYAMI.
           files: |
