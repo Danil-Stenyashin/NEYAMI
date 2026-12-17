@@ -28,3 +28,21 @@ test('yt-dlp: no arbitrary URLs or playlists, bounded audio', async () => {
   assert.equal((await loader.download('https://soundcloud.com/artist/song')).toString(), 'sample');
   assert.equal(count, 1);
 });
+
+test('public library: pagination, playlist links and profile validation', async () => {
+  const d = createDownloader('yt-dlp', async (_, args) => {
+    assert.equal(args.at(-1), 'https://soundcloud.com/test-profile/likes');
+    assert.equal(args[args.indexOf('--playlist-start') + 1], '31');
+    assert.equal(args[args.indexOf('--playlist-end') + 1], '61');
+    const rows = Array.from({length: 31}, (_, i) => JSON.stringify({ title: 'set ' + i,
+      webpage_url: 'https://soundcloud.com/artist/sets/s-' + i }));
+    return { stdout: Buffer.from(rows.join('\n')) };
+  });
+  const result = await d.library('https://soundcloud.com/test-profile?utm_source=x', 'likes', 30);
+  assert.equal(result.items.length, 30);
+  assert.equal(result.next, 60);
+  for (const bad of ['https://example.com/a', 'https://soundcloud.com/foo/bar', 'you', 'file:///test']) {
+    await assert.rejects(d.library(bad, 'sets', 0), { status: 400 });
+  }
+  await assert.rejects(d.library('foo', 'private', 0), { status: 400 });
+});

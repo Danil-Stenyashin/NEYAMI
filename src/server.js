@@ -1,4 +1,4 @@
-import { createDownloader } from './ytdlp.js';
+import { createDownloader, profileName } from './ytdlp.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -194,7 +194,10 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), soundCloud = crea
   });
 
   // yt-dlp runs only for requests from the local NEYAMI window.
-  for (const action of ['search', 'download']) {
+  const profileFile = path.join(dataDir, 'soundcloud-profile.txt');
+  let publicProfile = '';
+  try { publicProfile = profileName(fs.readFileSync(profileFile, 'utf8')); } catch { /* first launch */ }
+  for (const action of ['search', 'download', 'profile', 'library']) {
     route('POST', '/api/local-sc/' + action, async (req, res) => {
       if (!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
           !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(req.headers.host) ||
@@ -203,6 +206,15 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), soundCloud = crea
       const body = await readJson(req, 2048);
       const controller = new AbortController();
       res.once('close', () => controller.abort());
+      if (action === 'profile') {
+        if (body?.profile !== undefined) {
+          const slug = body.profile === '' ? '' : profileName(body.profile);
+          fs.writeFileSync(profileFile, slug, { mode: 0o600 });
+          publicProfile = slug;
+        }
+        return send(res, 200, { profile: publicProfile });
+      }
+      if (action === 'library') return send(res, 200, await downloader.library(body?.profile, body?.section, body?.offset, controller.signal));
       if (action === 'search') return send(res, 200, { items: await downloader.search(body?.q, controller.signal) });
       requireUser(req);
       if (body?.authorized !== true) throw new HttpError(400, 'Подтвердите права на запись');

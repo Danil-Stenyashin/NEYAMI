@@ -912,6 +912,92 @@ async function importTrack(link, title, button) {
   } catch (e) { button.disabled = false; button.textContent = 'Повторить'; toast(e.message); }
 }
 
+const scPost = (action, body) => api('/api/local-sc/' + action, { method: 'POST', body });
+let libraryTask;
+function loadLibrary(profile, section) {
+  const request = scPost('library', { profile, section, offset: 0 });
+  return request.catch(error => ({ error: error.message }));
+}
+function syncLibrary(body = {}) {
+  libraryTask = scPost('profile', body).then(({ profile }) => profile
+    ? { profile, likes: loadLibrary(profile, 'likes'), sets: loadLibrary(profile, 'sets') }
+    : { profile: '' }).catch(error => ({ error: error.message }));
+  return libraryTask;
+}
+
+async function mountLibrary(root, open, task = libraryTask || syncLibrary()) {
+  root.textContent = 'Загрузка библиотеки…';
+  const data = await task;
+  if (!root.isConnected || task !== libraryTask) return;
+  if (data.error) { root.textContent = data.error; return; }
+  if (!data.profile) {
+    root.innerHTML = `<h2>Публичная библиотека</h2>
+      <form class="row"><input type="text" required name="profile" placeholder="https://soundcloud.com/имя" aria-label="Ссылка на профиль">
+      <button>Подключить</button></form>
+      <p class="muted hint">Лайки и открытые плейлисты будут обновляться при запуске для всех на этом компьютере.</p>
+      <p role="alert"></p>`;
+    root.querySelector('form').onsubmit = async e => {
+      e.preventDefault();
+      const form = e.target;
+      form.querySelector('button').disabled = true;
+      const next = syncLibrary({ profile: form.elements.profile.value.trim() });
+      const result = await next;
+      if (result.error) {
+        root.querySelector('[role=alert]').textContent = result.error;
+        form.querySelector('button').disabled = false;
+      } else void mountLibrary(root, open, next);
+    };
+    return;
+  }
+  root.innerHTML = `<div class="row profile-bar"><a href="https://soundcloud.com/${esc(data.profile)}" target="_blank" rel="noopener noreferrer">@${esc(data.profile)}</a>
+    <button class="ghost" data-refresh>Обновить</button><button class="ghost" data-unlink>Отключить</button></div>
+    <div class="row"><button data-tab="likes">Лайки</button><button data-tab="sets">Плейлисты</button>
+    <input type="search" placeholder="В загруженных" aria-label="Фильтр библиотеки"></div><div class="collection"></div>`;
+  root.querySelector('[data-refresh]').onclick = () => mountLibrary(root, open, syncLibrary());
+  root.querySelector('[data-unlink]').onclick = () => mountLibrary(root, open, syncLibrary({ profile: '' }));
+  const filter = root.querySelector('input');
+  const pages = {};
+  const container = root.querySelector('.collection');
+  function show(key) {
+    for (const btn of root.querySelectorAll('[data-tab]')) btn.classList.toggle('active', btn.dataset.tab === key);
+    const page = pages[key] ||= { entries: new Map(), next: 0 };
+    const draw = () => {
+      const term = filter.value.trim().toLowerCase();
+      const entries = [...page.entries.values()].filter(x => (x.title + ' ' + x.artist).toLowerCase().includes(term));
+      container.innerHTML = `<ul class="sc-list">${entries.map((x, i) => `<li>
+        <a target="_blank" rel="noopener noreferrer" href="${esc(x.link)}">${esc(x.title)}</a>
+        <button data-play="${i}" class="icon-btn" title="Открыть в плеере">${icon('play')}</button>
+        <span class="muted">${esc(x.artist)} · SoundCloud</span></li>`).join('')}</ul>
+        <p role="status" class="muted">${page.loading ? 'Загрузка…' : esc(page.error || (entries.length ? '' : term ? 'Совпадений нет' : 'Нет открытых записей'))}</p>
+        ${page.next !== null && !page.loading ? '<button data-more>Загрузить ещё</button>' : ''}`;
+      container.onclick = e => {
+        const btn = e.target.closest('[data-play]');
+        if (btn) { const song = entries[btn.dataset.play]; open(song.link, song.title); }
+        if (e.target.closest('[data-more]')) void more();
+      };
+    };
+    async function more() {
+      if (page.loading) return;
+      page.loading = true;
+      draw();
+      const result = await (page.next === 0 && !page.error ? data[key] :
+        scPost('library', { profile: data.profile, section: key, offset: page.next }).catch(e => ({ error: e.message })));
+      page.loading = false;
+      page.error = result.error;
+      if (!result.error) {
+        for (const x of result.items) page.entries.set(x.link, x);
+        page.next = result.next;
+      }
+      if (root.isConnected && task === libraryTask && root.querySelector('[data-tab].active')?.dataset.tab === key) show(key);
+    }
+    filter.oninput = draw;
+    if (page.next === 0 && !page.loading && !page.error) void more();
+    else draw();
+  }
+  for (const btn of root.querySelectorAll('[data-tab]')) btn.onclick = () => show(btn.dataset.tab);
+  show('likes');
+}
+
 async function renderSources() {
   const page = document.createElement('section');
   view.replaceChildren(page);
@@ -962,6 +1048,13 @@ async function renderSources() {
       connected, importTrack, search: term => connected ? refreshLists(term) : publicResults(page.querySelector('#cloud'), term, open),
       beforeOpen: pauseForCloud,
     });
+    if (localSearch && !connected) {
+      const library = document.createElement('section');
+      page.querySelector('#cloud').after(library);
+      const old = page.querySelector('.sc-login');
+      if (old && !old.querySelector('#sc-connect, #sc-pairing')) old.hidden = true;
+      void mountLibrary(library, open);
+    }
     if (cloudLink) { open(cloudLink); cloudLink = null; }
     return open;
   }
@@ -1764,6 +1857,7 @@ async function boot() {
     retryTimer = setTimeout(boot, 5000);
     return;
   }
+  if (localSearch) void syncLibrary();
   $('#offline').classList.add('hidden');
   booted = true;
   renderAccount();
