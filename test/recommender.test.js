@@ -171,3 +171,21 @@ test('мост по звуку проходит через трек без те�
   const energy = items.map((i) => i.track.features.energy);
   assert.ok(energy[0] < energy.at(-1), 'энергия растёт по пути');
 });
+
+test('микс начинает с нового лайка, не повторяется и продолжает от хвоста', async () => {
+  const { mixWave } = await import('../src/recommender.js');
+  const tracks = [1, 2, 3, 4, 5].map((id) => ({
+    id, user_id: id === 4 ? 1 : id + 10, title: 'track'+id, tags: [id === 5 ? 'blocked' : 'house'],
+    features: { bpm: 120 + id, energy: .5, brightness: .5, dynamics: .5, percussive: .5 }, created_at: id,
+  }));
+  const common = {
+    userId: 1, tracks, reactions: [{ track_id: 2, value: 1, created_at: 20 }, { track_id: 1, value: 1, created_at: 10 }],
+    tagOverrides: new Map([['blocked', 'block']]), now: 22,
+  };
+  const first = mixWave({ ...common, count: 2 }).items;
+  assert.equal(first[0].track.id, 2);
+  assert.match(first[0].reasons[0], /лайков/);
+  const later = mixWave({ ...common, count: 3, anchor: first.at(-1).track.id, exclude: new Set(first.map((c) => c.track.id)) }).items;
+  const seen = [...first, ...later].map((c) => c.track.id);
+  assert.deepEqual(seen.slice().sort(), [1, 2, 3]);
+});

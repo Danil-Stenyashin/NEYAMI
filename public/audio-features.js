@@ -8,6 +8,7 @@
  *   brightness  — «яркость» (частота пересечений нуля ≈ где сосредоточен спектр)
  *   dynamics    — насколько трек «дышит»: разброс громкости
  *   percussive  — ударность: сила атак относительно общего уровня
+ *   waveform    — 96 нормированных отсчётов реальной огибающей для плеера
  */
 
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
@@ -73,7 +74,15 @@ export function extractFeatures(samples, sampleRate) {
   // доля «атак» в общей громкости; мягкая кривая, чтобы шкала не упиралась в 1
   const percussive = clamp01(envSum ? 1 - Math.exp(-(fluxSum / envSum) * 8) : 0);
 
-  return { bpm: estimateTempo(flux), energy: round(energy), brightness: round(brightness), dynamics: round(dynamics), percussive: round(percussive) };
+  const bars = Array.from({ length: 96 }, (_, i) => {
+    const first = Math.floor(i * n2 / 96), end = Math.floor((i + 1) * n2 / 96);
+    let sum = 0;
+    for (let j = first; j < end; j++) sum += env[j] ** 2;
+    return Math.sqrt(sum / Math.max(1, end - first));
+  });
+  const peak = Math.max(...bars, 1e-6);
+  const waveform = bars.map((b) => round(Math.sqrt(b / peak)));
+  return { bpm: estimateTempo(flux), energy: round(energy), brightness: round(brightness), dynamics: round(dynamics), percussive: round(percussive), waveform };
 }
 
 /** Темп по автокорреляции огибающей атак (кадры по 10 мс), с предпочтением «естественных» темпов около 120. */

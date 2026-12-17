@@ -1,6 +1,6 @@
 // NEYAMI — настольное приложение (Windows, а также macOS и Linux).
 // Внутри — тот же сервер NEYAMI, окно приложения и значок в трее. Node.js ставить не нужно.
-const { app, BrowserWindow, Tray, Menu, shell, clipboard, nativeImage, nativeTheme, Notification } = require('electron');
+const { app, BrowserWindow, Tray, Menu, shell, clipboard, nativeImage, nativeTheme, Notification, ipcMain } = require('electron');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -16,8 +16,27 @@ let tray = null;
 let server = null;
 let port = 3000;
 let quitting = false;
+let desktopCloud = null;
+let lan = false;
 
-if (IS_WIN) app.setAppUserModelId('ru.neyami.app'); // уведомления и группировка на панели задач Windows
+const previewDir = process.env.NEYAMI_DESKTOP_PROFILE;
+const previewPort = Number(process.env.NEYAMI_DESKTOP_PORT || 0);
+if (previewDir) {
+  if (!path.isAbsolute(previewDir) || !Number.isInteger(previewPort) || previewPort < 1024 || previewPort > 65535) {
+    throw new Error('Для отдельной копии нужны абсолютный NEYAMI_DESKTOP_PROFILE и NEYAMI_DESKTOP_PORT от 1024 до 65535.');
+  }
+  const normalized = (p) => IS_WIN ? path.resolve(p).toLowerCase() : path.resolve(p);
+  fs.mkdirSync(previewDir, { recursive: true, mode: 0o700 });
+  const absolute = fs.realpathSync(previewDir);
+  const production = app.getPath('userData');
+  const realProduction = fs.existsSync(production) ? fs.realpathSync(production) : production;
+  if (normalized(absolute) === normalized(realProduction)) {
+    throw new Error('Копия не должна использовать папку данных основного NEYAMI.');
+  }
+  app.setPath('userData', absolute);
+  app.setPath('sessionData', absolute);
+}
+if (IS_WIN) app.setAppUserModelId(previewDir ? 'ru.neyami.preview' : 'ru.neyami.app'); // уведомления и группировка на панели задач Windows
 
 // Только один экземпляр: повторный запуск просто показывает окно
 if (!app.requestSingleInstanceLock()) {
@@ -50,7 +69,10 @@ async function findPort() {
 }
 
 function lanAddress() {
-  for (const list of Object.values(os.networkInterfaces())) {
+  if (!lan) return null;
+  let interfaces;
+  try { interfaces = os.networkInterfaces(); } catch { return null; }
+  for (const list of Object.values(interfaces)) {
     for (const a of list ?? []) if ((a.family === 'IPv4' || a.family === 4) && !a.internal) return a.address;
   }
   return null;
@@ -62,18 +84,50 @@ const phoneUrl = () => {
 
 async function start() {
   const dataDir = path.join(app.getPath('userData'), 'data');
-  // При первом запуске — демо-каталог, чтобы было что послушать сразу
-  const { seedDemo } = await import(pathToFileURL(path.join(ROOT, 'src', 'demo.js')).href);
-  seedDemo({ dataDir });
+  const { readConfig } = await import('../src/config.js');
+  const { createSoundCloud, readSoundCloudEnv } = await import('../src/soundcloud.js');
+  const config = readConfig(path.join(app.isPackaged ? app.getPath('userData') : ROOT, '.env'));
+  const soundCloud = createSoundCloud(readSoundCloudEnv(config));
+  lan = !previewDir && !soundCloud.configured && config.NEYAMI_LAN === '1';
 
   const { createApp } = await import(pathToFileURL(path.join(ROOT, 'src', 'server.js')).href);
-  port = await findPort();
-  server = createApp({ dataDir });
+  port = previewDir ? previewPort : await findPort();
+  const embedded = soundCloud.origin === 'http://127.0.0.1:' + port;
+  server = createApp({ dataDir, soundCloud, desktopBrokerEnabled: embedded });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, () => { port = server.address().port; resolve(); });
+    server.listen(port, lan ? undefined : '127.0.0.1', () => { port = server.address().port; resolve(); });
   });
   console.log(`NEYAMI: http://localhost:${port}`);
+  const { desktopSoundCloud } = await import('./soundcloud-controller.mjs');
+  const localOrigin = () => 'http://localhost:' + port;
+  desktopCloud = desktopSoundCloud({
+    brokerOrigin: config.NEYAMI_SOUNDCLOUD_BROKER_ORIGIN || (embedded ? soundCloud.origin : null),
+    allowDev: (!config.NEYAMI_SOUNDCLOUD_BROKER_ORIGIN && embedded) || config.NEYAMI_SOUNDCLOUD_ALLOW_HTTP_LOOPBACK === '1',
+    getPrincipal: async () => {
+      if (!win || win.isDestroyed()) return null;
+      const [cookie] = await win.webContents.session.cookies.get({ url: localOrigin(), name: 'sid' });
+      if (!cookie || !/^[A-Za-z0-9_-]{43}$/.test(cookie.value)) return null;
+      const response = await fetch('http://127.0.0.1:' + port + '/api/me', {
+        headers: { Cookie: 'sid=' + cookie.value }, redirect: 'error', signal: AbortSignal.timeout(1500),
+      });
+      const { user } = await response.json();
+      return response.ok && user ? { id: user.id, sid: cookie.value } : null;
+    },
+    openBrowser: (url) => shell.openExternal(url),
+    onLinked: () => { if (!quitting) showWindow(); },
+  });
+  for (const method of ['status', 'begin', 'open', 'cancel', 'items', 'disconnect', 'reset']) {
+    ipcMain.handle('neyami:desktop-soundcloud:' + method, (event, ...args) => {
+      if (!win || win.isDestroyed() || event.sender !== win.webContents ||
+          event.senderFrame !== win.webContents.mainFrame || new URL(event.senderFrame.url).origin !== localOrigin()) {
+        throw new Error('Вызов не из окна NEYAMI.');
+      }
+      return desktopCloud[method](...args);
+    });
+  }
+  app.once('before-quit', () => desktopCloud?.close());
+
 
   createTray();
   // При автозапуске вместе с Windows стартуем в трей, без окна
@@ -94,19 +148,22 @@ function createWindow() {
     height: 820,
     minWidth: 380,
     minHeight: 560,
-    title: 'NEYAMI',
+    title: previewDir ? 'NEYAMI Preview: вход через браузер' : 'NEYAMI',
     icon: ICON,
     show: false,
     autoHideMenuBar: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#262624' : '#faf9f5',
     webPreferences: {
       contextIsolation: true,
+      preload: path.join(__dirname, 'soundcloud-preload.cjs'),
       sandbox: true,
       backgroundThrottling: false, // музыка не должна запинаться в свёрнутом окне
       autoplayPolicy: 'no-user-gesture-required',
     },
   });
   win.removeMenu();
+  if (previewDir) win.on('page-title-updated', (event) => event.preventDefault());
+
   const base = `http://localhost:${port}`;
   win.loadURL(`${base}/#/wave`);
   win.once('ready-to-show', () => win.show());
@@ -121,6 +178,8 @@ function createWindow() {
       const report = await win.webContents.executeJavaScript(`(async () => {
         const tags = await (await fetch('/api/tags')).json();
         const tracks = await (await fetch('/api/tracks?limit=100')).json();
+        if (!tracks.tracks.length) return { brand: document.querySelector('.brand')?.textContent.trim(),
+          tracks: 0, sources: !!document.querySelector('[data-nav=sources]'), ready: !!document.querySelector('#view h1') };
         const a = new Audio('/api/tracks/' + tracks.tracks[0].id + '/stream');
         a.muted = true;
         let audio = 'ok';
@@ -137,12 +196,19 @@ function createWindow() {
   }
 
   // Внешние ссылки — в обычном браузере, а не внутри приложения
+  function safeExternal(url) {
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'https:' && !u.username && !u.password) void shell.openExternal(u.href).catch(() => {});
+    } catch { /* malformed URL */ }
+  }
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.startsWith(base)) shell.openExternal(url);
+    try { if (new URL(url).origin !== base) safeExternal(url); } catch { /* malformed URL */ }
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e, url) => {
-    if (!url.startsWith(base)) { e.preventDefault(); shell.openExternal(url); }
+    try { if (new URL(url).origin === base) return; } catch { /* deny */ }
+    e.preventDefault(); safeExternal(url);
   });
 
   // Крестик прячет окно в трей: музыка и доступ с iPhone продолжают работать
@@ -152,7 +218,7 @@ function createWindow() {
     win.hide();
     if (!readPrefs().trayHintShown) {
       writePrefs({ trayHintShown: true });
-      notify('NEYAMI работает в фоне', 'Музыка и доступ с iPhone не прерываются. Выйти — правой кнопкой по значку у часов.');
+      notify('NEYAMI работает в фоне', 'Музыка продолжает играть. Выйти — правой кнопкой по значку у часов.');
     }
   });
   win.on('closed', () => { win = null; });
@@ -191,6 +257,7 @@ function updateTrayMenu() {
   const atLogin = app.getLoginItemSettings().openAtLogin;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Открыть NEYAMI', click: showWindow },
+    { label: 'Открыть в браузере', click: () => shell.openExternal('http://localhost:' + port + '/') },
     { label: 'Играть / пауза', click: () => clickInPage('#p-toggle') },
     { label: 'Следующий трек', click: () => clickInPage('#p-next') },
     { type: 'separator' },
@@ -202,7 +269,7 @@ function updateTrayMenu() {
           notify('Адрес скопирован', `Откройте ${phone} в Safari на iPhone в той же Wi-Fi сети.`);
         },
       }
-      : { label: 'Нет сети для iPhone', enabled: false },
+      : { label: 'Доступ по Wi-Fi выключен', enabled: false },
     {
       label: IS_WIN ? 'Запускать вместе с Windows' : 'Запускать при входе в систему',
       type: 'checkbox',

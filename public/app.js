@@ -1,5 +1,8 @@
-// NEYAMI — клиент. Без фреймворков: hash-роутинг, один <audio>, состояние в модуле.
+// NEYAMI — клиент. Hash-роутинг и два локальных медиаканала для перехода.
 import { extractFeatures } from './audio-features.js';
+import { mountCloud, permalink } from './cloud.js';
+import { saved, savedTracks, toggleSaved, stream } from './offline.js';
+import { transitions, remainingFade, rampGains, canControlDeckVolume } from './crossfade.js';
 import { icon, hydrateIcons } from './icons.js';
 
 // Часовой пояс — для «волны по контексту» (утро/вечер/выходные считаются по местному времени)
@@ -7,7 +10,19 @@ const TZ = new Date().getTimezoneOffset();
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const view = $('#view');
-const audio = $('#audio');
+let audio = $('#audio');
+let spare = $('#audio-next');
+const decks = [audio, spare];
+const smoothSupported = canControlDeckVolume(spare);
+let transition = 'smooth';
+try {
+  const key = localStorage.getItem('neyami.transition');
+  if (Object.hasOwn(transitions, key)) transition = key;
+  else if (localStorage.getItem('neyami.smooth') === 'off') transition = 'cut';
+} catch { /* private browser */ }
+const offlineReady = 'caches' in window && 'serviceWorker' in navigator && window.isSecureContext;
+let cloudLink = null;
+let returnRoute = null;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const fmt = (sec) => {
@@ -28,7 +43,11 @@ async function api(path, { method = 'GET', body, headers } = {}) {
     throw new Error('Нет связи с сервером NEYAMI — проверьте, что он запущен и вы в той же сети');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Ошибка ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Ошибка ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -45,7 +64,11 @@ const state = {
   me: null,
   settings: null,
   queue: [],          // [{track, reasons}]
-  mode: null,         // 'wave' | 'bridge' | 'list' | 'preview'
+  mode: null,         // 'wave' | 'mix' | 'bridge' | 'list' | 'preview'
+  queueEpoch: 0,
+  refill: null,
+  moving: null,
+  exhausted: false,
   seen: new Set(),    // треки, уже выданные волной в этой сессии
   bridge: null,       // {from, to, length}
   cur: null,          // текущий трек и трекинг прослушивания
@@ -99,7 +122,7 @@ function leaveCurrent() {
   const c = state.cur;
   if (!c) return { early: false };
   let early = false;
-  if (!c.outcomeSent && !c.preview && audio.duration > 0) {
+  if (!c.outcomeSent && !c.preview && c.playSent && audio.duration > 0) {
     const frac = audio.currentTime / audio.duration;
     if (frac >= 0.8) sendEvent('complete');
     else {
@@ -112,33 +135,158 @@ function leaveCurrent() {
   return { early };
 }
 
+
+function announcePlay() {
+  const c = state.cur;
+  if (!c || c.preview || c.playSent || audio.paused || audio.ended) return;
+  c.playSent = true;
+  sendEvent('play');
+}
+
+function selectCurrent(item, { startAt = 0, preview = false, uninterrupted = false } = {}) {
+  const cur = (state.cur = {
+    track: item.track, reasons: item.reasons ?? [], preview,
+    segments: [], seeks: [], segStart: null, lastT: startAt,
+    playSent: false, outcomeSent: false, programmaticSeek: startAt > 0, segSuggested: startAt > 0,
+  });
+  if (isWave()) state.seen.add(item.track.id); // считаем назначенные к воспроизведению, не предзагрузки
+  renderPlayer();
+  updateMediaSession(item.track);
+  loadHeat(item.track);
+  if (uninterrupted) {
+    cur.segStart = cur.lastT = audio.currentTime;
+    announcePlay();
+    setToggle(!audio.paused);
+    updateProgress();
+  }
+  return cur;
+}
 function playTrack(item, { startAt = 0, preview = false } = {}) {
+  $('.cloud-player')?.replaceChildren();
+  cancelMix();
   leaveCurrent();
   unlocking = false;
-  const { track, reasons = [] } = item;
-  const cur = (state.cur = {
-    track, reasons, preview,
-    segments: [], seeks: [], segStart: null, lastT: startAt,
-    outcomeSent: false, programmaticSeek: startAt > 0, segSuggested: startAt > 0,
-  });
-  // Старт с нужной секунды через media fragment (#t=) — так работает и на iPhone,
-  // где метаданные не грузятся до play(). Запасной вариант — перемотка после загрузки.
-  audio.src = `/api/tracks/${track.id}/stream${startAt > 0 ? `#t=${startAt.toFixed(1)}` : ''}`;
+  const cur = selectCurrent(item, { startAt, preview });
+  const deck = audio;
+  const initialDuration = item.track.duration || 0;
+  $('#p-time').textContent = fmt(startAt);
+  $('#p-dur').textContent = fmt(initialDuration);
+  if (!seekDragging) $('#p-seek').value = initialDuration > 0 ? Math.round((startAt / initialDuration) * 1000) : 0;
+  deck.src = stream(item.track) + (startAt > 0 ? '#t=' + startAt.toFixed(1) : '');
   if (startAt > 0) {
-    audio.addEventListener('loadedmetadata', () => {
-      if (state.cur === cur && Math.abs(audio.currentTime - startAt) > 1) {
+    deck.addEventListener('loadedmetadata', () => {
+      if (state.cur === cur && audio === deck && Math.abs(deck.currentTime - startAt) > 1) {
         cur.programmaticSeek = true;
-        audio.currentTime = startAt;
+        deck.currentTime = startAt;
       }
     }, { once: true });
   }
-  audio.play().catch(() => {
-    setToggle(false); // браузер не дал запустить звук сам — ждём нажатия ▶
+  deck.play().catch(() => {
+    if (state.cur === cur && audio === deck) setToggle(false); // autoplay заблокирован
   });
-  if (!preview) sendEvent('play');
-  renderPlayer();
-  updateMediaSession(track);
-  loadHeat(track);
+  prepareMix();
+}
+
+// Две дорожки целиком местные и принадлежат обычному каталогу NEYAMI.
+// В overlap не отправляем сегменты, автоскип или искусственный complete.
+let readyNext = null;
+let fade = null;
+let prepareGeneration = 0;
+function releaseIdle(deck) {
+  deck.pause();
+  deck.volume = 1;
+  deck.removeAttribute('src');
+  deck.load();
+}
+function cancelMix() {
+  const cancelled = fade;
+  if (cancelled?.timer) clearInterval(cancelled.timer);
+  fade = null;
+  prepareGeneration++;
+  try { audio.volume = 1; } catch { /* unsupported */ }
+  if (readyNext || cancelled) releaseIdle(spare);
+  readyNext = null;
+  if (cancelled?.started && cancelled.old === state.cur && !audio.paused && !audio.seeking && !audio.ended) {
+    state.cur.segStart = state.cur.lastT = audio.currentTime;
+  }
+}
+function canMixNow() {
+  return smoothSupported && transitions[transition].seconds > 0 && state.cur && !state.cur.preview && !unlocking;
+}
+function prepareMix() {
+  const item = state.queue[0];
+  if (!canMixNow() || fade || !item || item.track.id === state.cur.track.id || item.track.id === failedPreload) return;
+  if (readyNext === item) return;
+  if (readyNext) cancelMix();
+  readyNext = item;
+  spare.preload = 'auto';
+  spare.src = stream(item.track);
+}
+function tickMix() {
+  if (!canMixNow() || fade || audio.paused) return;
+  prepareMix();
+  const next = readyNext;
+  const preset = transitions[transition];
+  const seconds = Math.min(preset.seconds, spare.duration / 2);
+  const length = remainingFade(audio, seconds);
+  if (!next || next !== state.queue[0] || !length || spare.readyState < 2) return;
+  const old = state.cur, outgoing = audio, incoming = spare, gen = prepareGeneration;
+  let nextTime = 0;
+  const f = { old, outgoing, incoming, next, started: false, timer: null };
+  fade = f;
+  incoming.volume = 0;
+  const abandon = () => { if (fade === f) cancelMix(); };
+  incoming.play().then(() => {
+    if (fade !== f || gen !== prepareGeneration) return;
+    if (audio !== outgoing || old !== state.cur || next !== state.queue[0] || outgoing.paused || outgoing.seeking || outgoing.ended) return abandon();
+    const span = remainingFade(outgoing, seconds);
+    if (!span) return abandon();
+    closeSegment();
+    const t0 = outgoing.currentTime;
+    f.started = true;
+    const update = () => {
+      if (fade !== f) return;
+      if (outgoing.seeking || (outgoing.paused && !outgoing.ended) || next !== state.queue[0] || incoming.paused || incoming.error) return abandon();
+      // не гасить исходящий, когда входящая дорожка ещё не движется
+      if (incoming.readyState < 2 || incoming.currentTime < nextTime) return abandon();
+      nextTime = incoming.currentTime;
+      const progress = (outgoing.currentTime - t0) / span;
+      const gains = rampGains(progress, preset.equalPower);
+      outgoing.volume = gains.outgoing;
+      incoming.volume = gains.incoming;
+      setMixStatus(true);
+      if (progress >= 1 || outgoing.ended) finishMix(f);
+    };
+    f.timer = setInterval(update, 35);
+    update();
+  }).catch(() => {
+    if (fade !== f) return;
+    failedPreload = f.next.track.id;
+    abandon();
+  });
+}
+function finishMix(f) {
+  if (fade !== f || !f.started || f.old !== state.cur || state.queue[0] !== f.next || f.incoming.paused) return false;
+  clearInterval(f.timer);
+  fade = null;
+  readyNext = null;
+  f.old.outcomeSent = true; // переход был автоматическим, а не пользовательским пропуском
+  flushListen();
+  audio = f.incoming;
+  spare = f.outgoing;
+  releaseIdle(spare);
+  audio.volume = 1;
+  state.queue.shift();
+  selectCurrent(f.next, { uninterrupted: true });
+  queueAfterStart();
+  return true;
+}
+let mixUiFading = false;
+function setMixStatus(active) {
+  if (active === mixUiFading) return;
+  mixUiFading = active;
+  const badge = $('#p-mix');
+  if (badge) badge.classList.toggle('hidden', !active);
 }
 
 // ---------- iPhone: «разблокировка» звука первым касанием ----------
@@ -190,7 +338,7 @@ function updateMediaSession(track) {
 }
 if ('mediaSession' in navigator) {
   const handlers = {
-    play: () => audio.play(),
+    play: () => audio.play().catch(() => {}),
     pause: () => audio.pause(),
     nexttrack: () => (state.mode === 'preview' ? previewAction('no') : next()),
     previoustrack: () => { audio.currentTime = 0; },
@@ -210,89 +358,173 @@ function updatePositionState() {
   } catch { /* ignore */ }
 }
 
-audio.addEventListener('playing', () => {
-  if (unlocking) return;
-  const c = state.cur;
-  if (c && c.segStart == null) c.segStart = c.lastT = audio.currentTime;
-  // если старт с дропа прошёл без события перемотки — следующая перемотка уже от человека
-  if (c && c.programmaticSeek && !audio.seeking) c.programmaticSeek = false;
-  setToggle(true);
-  $('.wave-btn')?.classList.add('playing');
-});
-audio.addEventListener('pause', () => {
-  closeSegment();
-  setToggle(false);
-  $('.wave-btn')?.classList.remove('playing');
-});
-audio.addEventListener('timeupdate', () => {
-  updatePositionState();
-  const c = state.cur;
-  if (c && !audio.seeking && !audio.paused) {
-    if (c.segStart == null) c.segStart = audio.currentTime;
+for (const deck of decks) {
+  deck.addEventListener('playing', () => {
+    if (deck !== audio || unlocking) return;
+    const c = state.cur;
+    if (c && c.segStart == null && !fade?.started) c.segStart = c.lastT = audio.currentTime;
+    if (c?.programmaticSeek && !audio.seeking) c.programmaticSeek = false;
+    announcePlay();
+    setToggle(true);
+    $('.wave-btn')?.classList.add('playing');
+  });
+  deck.addEventListener('pause', () => {
+    if (deck !== audio) return;
+    // на естественном конце событие ended само завершает overlap
+    if (!audio.ended) cancelMix();
+    closeSegment();
+    if (!fade?.started) setMixStatus(false);
+    setToggle(false);
+    $('.wave-btn')?.classList.remove('playing');
+  });
+  deck.addEventListener('error', () => {
+    if (deck !== audio && (readyNext || fade)) {
+      // Помечаем неудачный preload: попытка обычного проигрывания остаётся на конце трека.
+      if (readyNext) failedPreload = readyNext.track.id;
+      cancelMix();
+      setMixStatus(false);
+    } else if (deck === audio && state.cur && !unlocking) {
+      cancelMix();
+      state.cur.outcomeSent = true; // сетевую ошибку не учим как dislike
+      setToggle(false);
+      toast('Не удалось воспроизвести трек');
+      if (isWave()) next();
+    }
+  });
+  deck.addEventListener('timeupdate', () => {
+    if (deck !== audio) return;
+    updatePositionState();
+    const c = state.cur;
+    if (c && !audio.seeking && !audio.paused && !fade?.started) {
+      if (c.segStart == null) c.segStart = audio.currentTime;
+      c.lastT = audio.currentTime;
+    }
+    if (!fade?.started) setMixStatus(false);
+    updateProgress();
+    tickMix();
+  });
+  deck.addEventListener('seeking', () => {
+    if (deck !== audio) return;
+    closeSegment();
+    cancelMix();
+    setMixStatus(false);
+  });
+  deck.addEventListener('seeked', () => {
+    if (deck !== audio || !state.cur) return;
+    const c = state.cur;
+    if (!c.programmaticSeek) c.seeks.push(audio.currentTime);
+    c.segSuggested = c.programmaticSeek;
+    c.programmaticSeek = false;
+    c.segStart = audio.paused ? null : audio.currentTime;
     c.lastT = audio.currentTime;
-  }
-  updateProgress();
-});
-audio.addEventListener('seeking', () => closeSegment());
-audio.addEventListener('seeked', () => {
-  const c = state.cur;
-  if (!c) return;
-  // перемотку, сделанную человеком, считаем сигналом «вот здесь интересно»
-  if (!c.programmaticSeek) c.seeks.push(audio.currentTime);
-  c.segSuggested = c.programmaticSeek; // дальше слушают либо с нашей подсказки, либо с выбранного места
-  c.programmaticSeek = false;
-  c.segStart = audio.paused ? null : audio.currentTime;
-  c.lastT = audio.currentTime;
-});
-audio.addEventListener('ended', () => {
-  if (unlocking || !state.cur) return;
-  const c = state.cur;
-  if (c && !c.outcomeSent && !c.preview) { sendEvent('complete'); c.outcomeSent = true; }
-  if (c?.preview) return; // быстрый поиск сам управляет переходами
-  next();
-});
+  });
+  deck.addEventListener('ended', () => {
+    if (deck !== audio || unlocking || !state.cur) return;
+    if (fade?.started && finishMix(fade)) return;
+    cancelMix();
+    setMixStatus(false);
+    const c = state.cur;
+    if (!c.outcomeSent && !c.preview && c.playSent) { sendEvent('complete'); c.outcomeSent = true; }
+    if (!c.preview) next();
+  });
+}
 
-async function next({ refresh = false } = {}) {
-  const { early } = leaveCurrent();
-  // В волне ранний пропуск — сильный сигнал: перестраиваем очередь сразу
-  if ((state.mode === 'wave') && (early || refresh)) state.queue = [];
-  if (!state.queue.length && state.mode === 'wave') await refillWave();
-  const item = state.queue.shift();
-  if (!item) {
-    audio.pause();
-    state.cur = null;
-    toast(state.mode === 'bridge' ? 'Мост пройден' : 'Очередь закончилась');
-    renderPlayer();
-    return;
-  }
-  playTrack(item);
-  if (state.mode === 'wave' && state.queue.length < 3) refillWave(true);
+function isWave() { return state.mode === 'wave' || state.mode === 'mix'; }
+let failedPreload = null;
+function invalidateQueue({ clear = false } = {}) {
+  state.queueEpoch++;
+  state.refill = null;
+  state.moving = null;
+  state.exhausted = false;
+  failedPreload = null;
+  cancelMix();
+  setMixStatus(false);
+  if (clear) state.queue = [];
+}
+
+function queueAfterStart() {
+  failedPreload = null;
+  setMixStatus(false);
+  prepareMix();
+  if (isWave() && state.queue.length < 3) void refillWave();
   if (location.hash.startsWith('#/wave')) renderQueue();
 }
 
-async function refillWave(append = false) {
-  if (state.cur) state.seen.add(state.cur.track.id);
-  try {
-    const exclude = [...state.seen, ...state.queue.map((i) => i.track.id)].slice(-300).join(',');
-    const data = await api(`/api/wave?count=10&tz=${TZ}&exclude=${exclude}`);
-    for (const it of data.items) state.seen.add(it.track.id);
-    state.queue = append ? state.queue.concat(data.items) : data.items;
-    if (data.items.length === 0 && state.seen.size) {
-      state.seen = new Set(state.cur ? [state.cur.track.id] : []); // каталог закончился — начинаем новый круг
+async function next({ refresh = false, starting = false } = {}) {
+  if (state.moving) return state.moving;
+  if (refresh && isWave()) invalidateQueue({ clear: true });
+  cancelMix();
+  setMixStatus(false);
+  const { early } = leaveCurrent();
+  if (!starting && state.mode === 'wave' && early && !refresh) invalidateQueue({ clear: true });
+  const epoch = state.queueEpoch;
+  const task = (async () => {
+    if (!state.queue.length && isWave()) await refillWave({ starting, retry: true });
+    if (state.queueEpoch !== epoch) return;
+    const item = state.queue.shift();
+    if (item) {
+      playTrack(item);
+      queueAfterStart();
+    } else {
+      audio.pause();
+      state.cur = null;
+      toast(state.mode === 'bridge' ? 'Мост пройден' : 'Очередь закончилась');
+      renderPlayer();
+      if (location.hash.startsWith('#/wave')) renderQueue();
     }
-    state.profile = data.profile;
-    if (location.hash.startsWith('#/wave')) { renderQueue(); renderProfileChips(); }
-  } catch (e) { toast(e.message); }
+  })();
+  state.moving = task;
+  try { await task; }
+  finally { if (state.moving === task) state.moving = null; }
 }
 
-async function startWave() {
+function refillWave({ starting = false, retry = false } = {}) {
+  if (!state.me || !isWave() || (state.exhausted && !retry)) return Promise.resolve();
+  if (state.refill) return state.refill;
+  const epoch = state.queueEpoch;
+  const mode = state.mode;
+  const user = state.me.id;
+  const anchor = starting ? null : (state.queue.at(-1)?.track.id ?? state.cur?.track.id);
+  const exclude = new Set([...state.seen, ...state.queue.map((i) => i.track.id)]);
+  if (state.cur) exclude.add(state.cur.track.id);
+  const query = new URLSearchParams({ count: mode === 'mix' ? '8' : '10', tz: String(TZ), exclude: [...exclude].slice(-300).join(',') });
+  if (anchor && mode === 'mix') query.set('anchor', anchor);
+  const task = (async () => {
+    try {
+      const data = await api('/api/wave' + (mode === 'mix' ? '/mix' : '') + '?' + query);
+      if (epoch !== state.queueEpoch || mode !== state.mode || user !== state.me?.id) return;
+      const blocked = new Set([...state.seen, ...state.queue.map((i) => i.track.id), state.cur?.track.id]);
+      const added = data.items.filter((i) => { if (blocked.has(i.track.id)) return false; blocked.add(i.track.id); return true; });
+      state.queue.push(...added);
+      state.exhausted = !added.length;
+      state.profile = data.profile;
+      prepareMix();
+      if (location.hash.startsWith('#/wave')) { renderQueue(); renderProfileChips(); }
+    } catch (e) {
+      if (epoch === state.queueEpoch) toast(e.message);
+    }
+  })();
+  state.refill = task;
+  task.finally(() => { if (state.refill === task) state.refill = null; });
+  return task;
+}
+
+function startWave(mode = 'wave') {
   if (!state.me) return (location.hash = '#/login');
-  state.mode = 'wave';
-  state.queue = [];
-  await refillWave();
-  next();
+  invalidateQueue({ clear: true });
+  state.seen.clear();
+  state.mode = mode;
+  if (location.hash === '#/likes') location.hash = '#/wave';
+  if (location.hash.startsWith('#/wave')) renderQueue();
+  return next({ starting: true });
 }
 
+function togglePlayback() {
+  if (!state.cur) return;
+  if (audio.paused) $('.cloud-player')?.replaceChildren();
+  if (audio.paused) audio.play().catch(() => toast('Нажмите ещё раз, чтобы включить звук'));
+  else audio.pause();
+}
 // ---------- плеер: UI ----------
 function setToggle(playing) {
   $('#p-toggle').innerHTML = icon(playing ? 'pause' : 'play', 20);
@@ -324,8 +556,8 @@ $('#p-seek').addEventListener('change', (e) => {
   seekDragging = false;
   if (audio.duration > 0) audio.currentTime = (e.target.value / 1000) * audio.duration;
 });
-$('#p-toggle').addEventListener('click', () => (audio.paused ? audio.play() : audio.pause()));
-$('#p-next').addEventListener('click', () => next());
+$('#p-toggle').addEventListener('click', togglePlayback);
+$('#p-next').addEventListener('click', () => state.mode === 'preview' ? previewAction('no') : next());
 $('#p-drop').addEventListener('click', () => {
   const c = state.cur;
   if (!c) return;
@@ -346,49 +578,57 @@ $('#p-dislike').addEventListener('click', async () => {
   next({ refresh: true });
 });
 
-// Тепловая карта под прогрессом: где слушают чаще + отмеченный дроп
+// Огибающая файла, или прежняя тепловая карта для треков без признаков.
+let heatFrame = null;
 async function loadHeat(track) {
-  const canvas = $('#p-heat');
-  const ctx = canvas.getContext('2d');
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const frame = { cur: state.cur, track, heat: null };
+  heatFrame = frame;
+  refreshHeat();
   try {
     const { heat, moment } = await api(`/api/tracks/${track.id}/heat`);
-    if (state.cur?.track.id !== track.id) return;
+    if (heatFrame !== frame || state.cur !== frame.cur) return;
     track.moment = moment;
-    drawHeat(canvas, heat, moment, track.duration || audio.duration);
-  } catch { /* не критично */ }
+    frame.heat = heat;
+    refreshHeat();
+  } catch { /* при недоступности статистики сохраняем волну файла */ }
 }
 
-function drawHeat(canvas, heat, moment, duration) {
+function refreshHeat() {
+  const canvas = $('#p-heat');
+  if (heatFrame?.cur !== state.cur || !heatFrame) {
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    return;
+  }
+  const { track, heat } = heatFrame;
+  const waveform = track.features?.waveform;
+  canvas.title = waveform ? 'Форма звука; отмечен лучший момент' : 'Где слушают чаще; отмечен лучший момент';
+  drawHeat(canvas, waveform ?? heat?.heard ?? [], track.moment, track.duration || audio.duration, Boolean(waveform));
+}
+addEventListener('resize', refreshHeat);
+
+function drawHeat(canvas, bins, moment, duration, waveform) {
   const ctx = canvas.getContext('2d');
-  const w = (canvas.width = canvas.clientWidth * devicePixelRatio);
-  const h = (canvas.height = canvas.clientHeight * devicePixelRatio);
+  const w = (canvas.width = Math.round(canvas.clientWidth * devicePixelRatio));
+  const h = (canvas.height = Math.round(canvas.clientHeight * devicePixelRatio));
   ctx.clearRect(0, 0, w, h);
+  if (!w || !h || !bins.length) return;
   const css = getComputedStyle(document.documentElement);
   const accent = css.getPropertyValue('--accent').trim() || '#c96442';
   const faint = css.getPropertyValue('--faint').trim() || '#a9a69c';
-  const max = Math.max(1, ...heat.heard);
-  const bw = w / heat.heard.length;
-  ctx.globalAlpha = 0.45;
-  ctx.fillStyle = faint;
-  heat.heard.forEach((v, i) => {
-    const bh = Math.max(1, (v / max) * h);
-    ctx.fillRect(i * bw, h - bh, Math.max(1, bw - 1), bh);
+  const max = Math.max(1, ...bins), bw = w / bins.length;
+  const x0 = duration > 0 && moment ? Math.max(0, Math.min(w, moment.start / duration * w)) : -1;
+  const x1 = duration > 0 && moment ? Math.max(0, Math.min(w, moment.end / duration * w)) : -1;
+  bins.forEach((v, i) => {
+    const x = i * bw, bh = Math.max(1, (v / max) * (waveform ? 0.9 : 1) * h);
+    const marked = x0 >= 0 && x + bw >= x0 && x <= x1;
+    ctx.globalAlpha = marked ? 0.7 : 0.45;
+    ctx.fillStyle = marked ? accent : faint;
+    ctx.fillRect(x, waveform ? (h - bh) / 2 : h - bh, Math.max(1, bw - devicePixelRatio), bh);
   });
-  if (duration > 0) {
-    // лучший момент: участок акцентным цветом + метка начала
-    const x0 = (moment.start / duration) * w;
-    const x1 = (moment.end / duration) * w;
-    ctx.globalAlpha = 0.35;
-    ctx.fillStyle = accent;
-    heat.heard.forEach((v, i) => {
-      const x = i * bw;
-      if (x + bw < x0 || x > x1) return;
-      const bh = Math.max(1, (v / max) * h);
-      ctx.fillRect(x, h - bh, Math.max(1, bw - 1), bh);
-    });
+  if (x0 >= 0) {
     ctx.globalAlpha = 1;
-    ctx.fillRect(x0, 0, 1.5 * devicePixelRatio, h);
+    ctx.fillStyle = accent;
+    ctx.fillRect(Math.min(w - 1, x0), 0, 1.5 * devicePixelRatio, h);
   }
   ctx.globalAlpha = 1;
 }
@@ -420,12 +660,13 @@ function trackRow(item, idx) {
         <a href="#/u/${encodeURIComponent(t.artist.username)}">${esc(t.artist.username)}</a>
         <span>${fmt(t.duration)}</span>
         ${t.features?.bpm ? `<span title="Темп, определён анализом звука">${t.features.bpm} BPM</span>` : ''}
-        <span class="stat" title="Лайки">${icon('heart', 12)}${t.likes}</span>
+        <span class="stat" title="Лайки" ${t.likes == null ? 'hidden' : ''}>${icon('heart', 12)}${t.likes ?? ''}</span>
         ${t.tags.map((g) => `<a class="chip tag" href="#/tag/${encodeURIComponent(g)}">#${esc(g)}</a>`).join('')}
       </div>
       ${item.reasons?.length ? `<div class="why" title="${esc(item.reasons.join(' · '))}">${esc(item.reasons[0])}</div>` : ''}
     </div>
     <div class="actions">
+      ${offlineReady ? `<button data-act="save" class="icon-btn ${saved.has(t.version) ? 'active' : ''}" title="${saved.has(t.version) ? 'Убрать с устройства' : 'Сохранить на устройстве'}">${icon(saved.has(t.version) ? 'check' : 'download')}</button>` : ''}
       <button data-act="drop" class="icon-btn opt" title="С лучшего момента (${fmt(t.moment.start)})">${icon('target')}</button>
       <button data-act="like" class="icon-btn ${liked ? 'active' : ''}" title="Нравится">${icon(liked ? 'heartFill' : 'heart')}</button>
       ${isMine
@@ -448,17 +689,33 @@ function renderTrackList(container, items, { mode = 'list' } = {}) {
     const item = items[idx];
     const act = btn.dataset.act;
     if (act === 'play' || act === 'drop') {
-      state.mode = mode;
+      invalidateQueue({ clear: true });
+      state.mode = mode ?? 'list';
       state.queue = items.slice(idx + 1);
       playTrack(item, { startAt: act === 'drop' ? item.track.moment.start : 0 });
-      renderTrackList(container, items, { mode });
+      queueAfterStart();
+      if (container.isConnected && !location.hash.startsWith('#/wave')) renderTrackList(container, items, { mode });
+    } else if (act === 'save') {
+      btn.disabled = true;
+      try {
+        const added = await toggleSaved(item.track);
+        toast(added ? 'Сохранено на устройстве' : 'Удалено из кеша');
+        if (container.isConnected) {
+          if (location.hash === '#/saved') await renderSaved();
+          else renderTrackList(container, items, { mode });
+        }
+      } catch (error) {
+        toast(error.name === 'QuotaExceededError' ? 'На устройстве недостаточно места' : 'Не удалось изменить кеш. Проверьте соединение и место на диске.');
+      } finally { btn.disabled = false; }
     } else if (act === 'like') {
       await react(item.track, item.track.my_reaction > 0 ? 0 : 1);
       renderTrackList(container, items, { mode });
       if (state.cur?.track.id === item.track.id) { state.cur.track.my_reaction = item.track.my_reaction; renderPlayer(); }
     } else if (act === 'delete') {
       if (!confirm(`Удалить «${item.track.title}»?`)) return;
-      await api(`/api/tracks/${item.track.id}`, { method: 'DELETE' }).catch((er) => toast(er.message));
+      try { await api(`/api/tracks/${item.track.id}`, { method: 'DELETE' }); }
+      catch (er) { toast(er.message); return; }
+      if (saved.has(item.track.version)) await toggleSaved(item.track).catch(() => toast('Очистите кеш вручную'));
       items.splice(idx, 1);
       renderTrackList(container, items, { mode });
     } else if (act === 'report') {
@@ -490,35 +747,261 @@ const routes = {
   new: () => renderList('Новое', '/api/tracks'),
   top: () => renderList('Лучшее', '/api/tracks?sort=top'),
   following: () => requireLogin() && renderList('Новое от подписок', '/api/tracks?feed=following'),
-  likes: () => requireLogin() && renderList('Мне нравится', '/api/likes'),
+  likes: () => requireLogin() && renderList('Мне нравится', '/api/likes', { mix: true }),
   tag: (tag) => renderList(`#${tag}`, `/api/tracks?tag=${encodeURIComponent(tag)}`),
   search: (q) => renderList(`Поиск: ${q}`, `/api/tracks?q=${encodeURIComponent(q)}`),
   u: renderProfile,
   upload: renderUpload,
+  sources: renderSources,
+  saved: renderSaved,
   taste: renderTaste,
   login: renderLogin,
 };
 
 function requireLogin() {
   if (state.me) return true;
+  returnRoute = location.hash;
   location.hash = '#/login';
   return false;
 }
 
 async function router() {
-  const [name = 'wave', ...rest] = location.hash.replace(/^#\/?/, '').split('/');
-  const arg = decodeURIComponent(rest.join('/'));
+  const [name, ...rest] = (location.hash.replace(/^#\/?/, '').split('?')[0] || 'wave').split('/');
+  let arg;
+  try { arg = decodeURIComponent(rest.join('/')); } catch { arg = ''; }
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === name));
   if (state.mode === 'preview' && name !== 'quick') stopPreview();
-  const fn = routes[name] ?? routes.wave;
+  const fn = Object.hasOwn(routes, name) ? routes[name] : routes.wave;
   view.innerHTML = '<p class="muted">Загрузка…</p>';
   try { await fn(arg); } catch (e) { view.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
 }
 
-async function renderList(title, url) {
+async function renderSaved() {
+  const page = document.createElement('section');
+  view.replaceChildren(page);
+  page.innerHTML = '<h1>На устройстве</h1><p class="muted">Для кеша откройте приложение через localhost или HTTPS.</p>';
+  if (!offlineReady) return;
+  const items = await savedTracks();
+  if (!page.isConnected) return;
+  const mb = items.reduce((sum, i) => sum + i.bytes, 0) / 1048576;
+  page.innerHTML = `<h1>На устройстве</h1><p class="lead">${mb.toFixed(1)} МБ · Кеш доступен всем в этом профиле браузера, даже после выхода.</p><div id="saved-list"></div>`;
+  if (items.length) renderTrackList($('#saved-list'), items);
+  else $('#saved-list').innerHTML = '<p>Нажмите на стрелку вниз рядом с треком в <a href="#/new">библиотеке</a>, чтобы слушать без сети.</p>';
+}
+
+async function renderList(title, url, { mix = false } = {}) {
   const { tracks } = await api(url);
-  view.innerHTML = `<h1>${esc(title)}</h1><div id="list"></div>`;
+  view.innerHTML = `<h1>${esc(title)}</h1>${mix && tracks.length ? '<button id="likes-mix" class="wave-mix">Микс из лайков</button>' : ''}<div id="list"></div>`;
+  if ($('#likes-mix')) $('#likes-mix').onclick = () => startWave('mix');
   renderTrackList($('#list'), tracks.map((track) => ({ track })));
+}
+
+// ---------- Внешние источники: отдельный экран, не локальный каталог ----------
+const scSections = [
+  ['likes', 'Любимые треки'],
+  ['playlists', 'Мои плейлисты'],
+  ['likedPlaylists', 'Сохранённые плейлисты'],
+];
+const scOutcomes = {
+  connected: 'SoundCloud подключён.',
+  denied: 'Подключение отменено или отклонено.',
+  expired: 'Попытка подключения устарела. Начните заново.',
+  unavailable: 'Не удалось подключиться к SoundCloud. Попробуйте позже.',
+};
+async function renderSources() {
+  const page = document.createElement('section');
+  view.replaceChildren(page);
+  page.innerHTML = '<h1>Источники</h1><p class="muted" role="status">Загрузка…</p>';
+  const before = location.hash;
+  const outcome = new URLSearchParams(before.split('?')[1]).get('connection');
+  if (outcome) history.replaceState(null, '', '#/sources');
+  const current = () => page.isConnected && location.hash === '#/sources';
+  const desktop = window.neyamiDesktopSoundCloud;
+  if (!state.me) {
+    page.innerHTML = `<h1>SoundCloud</h1><div id="cloud"></div>
+      <div class="sc-login"><h2>Моя библиотека SoundCloud</h2>
+      <p class="muted">Войдите в NEYAMI, чтобы подключить лайки и плейлисты.</p>
+      <button id="sc-login">Войти в NEYAMI</button></div>`;
+    $('#sc-login').onclick = () => { returnRoute = '#/sources'; location.hash = '#/login'; };
+    setupCloud(false);
+    return;
+  }
+  const sc = await (desktop ? desktop.status() : api('/api/soundcloud/status')).catch((err) => {
+    if (current()) page.querySelector('[role=status]').textContent = err.message;
+  });
+  if (!sc || !current()) return;
+  const notice = sc.message || (Object.hasOwn(scOutcomes, outcome) ? scOutcomes[outcome] : '');
+  const available = desktop ? sc.configured : sc.available;
+  const actions = sc.connected
+    ? '<div class="row"><button id="sc-reload">Обновить</button><button class="ghost" id="sc-disconnect">Отключить</button></div>'
+    : desktop && sc.pending ? `<p>Код для браузера: <strong id="sc-pairing">${esc(sc.pairing)}</strong></p>
+      <div class="row"><button class="primary" id="sc-open">${sc.opened ? 'Снова открыть браузер' : 'Открыть системный браузер'}</button>
+      <button class="ghost" id="sc-cancel">Отменить</button></div>`
+    : '<button class="primary" id="sc-connect">Connect with SoundCloud</button>';
+  page.innerHTML = `
+    <h1>SoundCloud</h1>
+    <div id="cloud"></div>
+    <div class="sc-login sc-source">
+      <h2>Моя библиотека SoundCloud</h2>
+      <p class="muted" id="sc-note" role="status">${esc(notice)}</p>
+      ${available ? actions : (sc.configured ?
+        `<p>Для подключения откройте <a href="${esc(sc.origin)}/#/sources">${esc(sc.origin)}</a> и войдите в NEYAMI на этом адресе.</p>` :
+        `<p class="muted">${sc.invalidConfig ? 'Проверьте ключи и адрес возврата в .env.' : 'Для автоматической загрузки лайков и плейлистов нужны ключи приложения SoundCloud.'}</p>
+         <details><summary>Как подключить</summary><p>${desktop ? 'В Windows укажите параметры в %APPDATA%\\NEYAMI\\.env или адрес сервера NEYAMI_SOUNDCLOUD_BROKER_ORIGIN.' : 'В папке проекта создайте .env из .env.example.'} Заполните CLIENT_ID, CLIENT_SECRET и REDIRECT_URI с префиксом SOUNDCLOUD_ и перезапустите NEYAMI.</p>
+         <a href="https://github.com/Danil-Stenyashin/NEYAMI/blob/main/README-SOUNDCLOUD.md" target="_blank" rel="noopener noreferrer">Инструкция ↗</a></details>`)}
+      <p class="hint"><a href="/soundcloud-privacy.html">Данные и отключение</a></p>
+    </div>
+    <div id="sc-lists"></div>`;
+  const openWidget = setupCloud(sc.connected);
+  function setupCloud(connected) {
+    const open = mountCloud(page.querySelector('#cloud'), {
+      connected, search: term => refreshLists(term),
+      beforeOpen() { cancelMix(); audio.pause(); },
+    });
+    if (cloudLink) { open(cloudLink); cloudLink = null; }
+    return open;
+  }
+  const sel = (id) => page.querySelector(id);
+  const note = sel('#sc-note');
+  if (desktop && available && !sc.connected) {
+    const stop = sel('#sc-cancel'), open = sel('#sc-open'), start = sel('#sc-connect');
+    if (start) start.onclick = async () => {
+      start.disabled = true;
+      try {
+        const out = await desktop.begin();
+        if (!current()) return;
+        if (out.ok) await renderSources();
+        else { note.textContent = out.message; start.disabled = false; }
+      } catch {
+        if (current()) { note.textContent = 'Не удалось начать подключение.'; start.disabled = false; }
+      }
+    };
+    if (open) open.onclick = async () => {
+      open.disabled = true;
+      try {
+        const out = await desktop.open();
+        if (!current()) return;
+        if (out.ok) note.textContent = 'Введите код в открытом браузере. NEYAMI ждёт подтверждения.';
+        else note.textContent = out.message;
+      } catch { if (current()) note.textContent = 'Не удалось открыть браузер.'; }
+      finally { open.disabled = false; }
+    };
+    if (stop) stop.onclick = async () => {
+      stop.disabled = true;
+      await desktop.cancel().catch(() => {});
+      if (current()) await renderSources();
+    };
+    if (sc.pending) {
+      const check = async () => {
+        if (!current()) return;
+        const next = await desktop.status().catch(() => null);
+        if (!current()) return;
+        if (next && (next.connected || !next.pending)) { await renderSources(); return; }
+        setTimeout(check, 700);
+      };
+      setTimeout(check, 700);
+    }
+    return;
+  }
+  if (available && !sc.connected) {
+    const button = sel('#sc-connect');
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const { url } = await api('/api/soundcloud/connect', { method: 'POST' });
+        const dest = new URL(url);
+        if (!current() || dest.origin !== 'https://secure.soundcloud.com' || dest.pathname !== '/authorize') return;
+        location.assign(dest.href);
+      } catch (e) { note.textContent = e.message; button.disabled = false; }
+    };
+  }
+  if (!available || !sc.connected) return;
+  if (!desktop) setTimeout(() => { if (current()) void renderSources(); }, sc.expiresIn + 100);
+  else {
+    const check = async () => {
+      if (!current()) return;
+      const next = await desktop.status().catch(() => null);
+      if (!current()) return;
+      if (next && !next.connected) { await renderSources(); return; }
+      setTimeout(check, 4000);
+    };
+    setTimeout(check, 4000);
+  }
+  let generation = 0;
+  let disconnected = false;
+  let searchGeneration = 0;
+  function refreshLists(term = '') {
+    const sections = term ? [['search', 'Результаты поиска']] : scSections;
+    const active = term ? ++searchGeneration : ++generation;
+    const valid = () => active === (term ? searchGeneration : generation);
+    sel(term ? '#sc-results' : '#sc-lists').innerHTML = sections.map(([k, title]) => `
+      <section class="sc-section"><h2>${title}</h2><ul id="sc-data-${k}" class="sc-list"></ul>
+      <p id="sc-error-${k}" class="muted" aria-live="polite"></p>
+      <button id="sc-more-${k}" class="ghost hidden">Загрузить ещё</button></section>`).join('');
+    for (const [k] of sections) {
+      const ul = sel('#sc-data-' + k), err = sel('#sc-error-' + k), more = sel('#sc-more-' + k);
+      const seen = new Set();
+      async function load(cursor = null) {
+        err.textContent = 'Загрузка…';
+        more.disabled = true;
+        try {
+          const query = cursor ? '?cursor=' + encodeURIComponent(cursor) : term ? '?q=' + encodeURIComponent(term) : '';
+          const data = desktop ? await desktop.items(k, cursor, term) : await api('/api/soundcloud/items/' + k + query);
+          if (desktop && !data.ok) throw Object.assign(new Error(data.message), { status: data.status });
+          if (!current() || disconnected || !valid()) return;
+          for (const x of data.items) {
+            const id = JSON.stringify([x.title, x.artist, x.link]);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const li = document.createElement('li');
+            if (x.link) {
+              const u = new URL(x.link);
+              if (u.origin !== 'https://soundcloud.com') continue;
+              const a = document.createElement('a');
+              a.textContent = x.title; a.href = u.href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+              li.append(a);
+              if (permalink(u.href)) {
+                const listen = document.createElement('button');
+                listen.title = 'Открыть в плеере SoundCloud';
+                listen.className = 'icon-btn';
+                listen.innerHTML = icon('play');
+                listen.onclick = () => openWidget(u.href);
+                li.append(listen);
+              }
+            } else {
+              const span = document.createElement('span');
+              span.textContent = x.title; li.append(span);
+            }
+            const by = document.createElement('span');
+            by.className = 'muted'; by.textContent = x.artist + ' · SoundCloud'; li.append(by);
+            ul.append(li);
+          }
+          err.textContent = !ul.children.length && !data.next ? 'В этом списке пока ничего нет.' : '';
+          more.classList.toggle('hidden', !data.next);
+          more.onclick = () => load(data.next);
+        } catch (e) {
+          if (current() && !disconnected && valid()) {
+            if (e.status === 401) void renderSources();
+            else err.textContent = e.message;
+          }
+        } finally { more.disabled = false; }
+      }
+      void load();
+    }
+  }
+  sel('#sc-reload').onclick = () => refreshLists();
+  sel('#sc-disconnect').onclick = async () => {
+    sel('#sc-disconnect').disabled = true;
+    try {
+      const { revoked } = await (desktop ? desktop.disconnect() : api('/api/soundcloud/disconnect', { method: 'POST' }));
+      disconnected = true; generation++;
+      if (!current()) return;
+      await renderSources();
+      if (!revoked && location.hash === '#/sources' && view.querySelector('#sc-note')) view.querySelector('#sc-note').textContent =
+        'Отключено в NEYAMI. SoundCloud не подтвердил отзыв доступа: его можно проверить в настройках SoundCloud.';
+    } catch (e) { if (current()) { note.textContent = e.message; sel('#sc-disconnect').disabled = false; } }
+  };
+  refreshLists();
 }
 
 // ---------- Волна ----------
@@ -533,32 +1016,69 @@ function saveSettings(patch, { refill = true } = {}) {
     const body = pendingSettings;
     pendingSettings = {};
     await api('/api/wave/settings', { method: 'PUT', body }).catch((e) => toast(e.message));
-    if (refill && state.mode === 'wave') { state.queue = []; refillWave(); }
+    if (refill && isWave()) { invalidateQueue({ clear: true }); void refillWave(); }
   }, 350);
 }
+
+// A stack of continuous wave traces, drawn at the layout's native resolution.
+function waveArt() {
+  const traces = Array.from({ length: 44 }, (_, i) => {
+    const t = i / 43;
+    const points = Array.from({ length: 161 }, (_, j) => {
+      const x = j / 160;
+      const amp = Math.sin(Math.PI * x) ** .86;
+      const y = 110 + amp * (56 * Math.sin(8 * x - 2.4 * t) + 32 * Math.sin(13 * x + 3 * t) + 62 * (t - .5));
+      return (j ? 'L' : 'M') + (x * 500).toFixed(1) + ' ' + y.toFixed(1);
+    });
+    return `<path d="${points.join('')}" opacity="${.36 + .6 * t}"/>`;
+  });
+  return `<svg class="wave-art" viewBox="0 0 500 220" fill="none" stroke="currentColor" aria-hidden="true">${traces.join('')}</svg>`;
+}
+const artwork = waveArt();
 
 async function renderWave() {
   if (!state.me) {
     view.innerHTML = `
-      <section class="hero">
-        <h1>Музыка без цензуры и волна, которая вас слышит</h1>
-        <p class="lead">Учится на том, что вы дослушиваете и пропускаете, и объясняет каждый трек.</p>
-        <a href="#/login"><button class="primary wave-btn">Войти или создать аккаунт</button></a>
+      <section class="welcome">
+        ${artwork}
+        <h1>Моя волна</h1>
+        <p>Ваши треки, плавные переходы и подборка,<br>которая меняется вместе с вашим вкусом.</p>
+        <div class="row"><a class="cta" href="#/sources">${icon('headphones')} Открыть SoundCloud</a>
+        <a class="link-button" href="#/upload">${icon('plus')} Добавить музыку</a></div>
       </section>`;
     return;
   }
-  if (!state.settings) state.settings = (await api('/api/wave/settings')).settings;
-  const s = state.settings;
-  const { tags } = await api('/api/tags');
+  const route = location.hash;
+  const [settings, { tags }, library] = await Promise.all([
+    state.settings || api('/api/wave/settings').then(data => data.settings),
+    api('/api/tags'), api('/api/tracks?limit=1'),
+  ]);
+  if (route !== location.hash || !state.me) return;
+  const s = state.settings = settings;
+  const empty = !library.tracks.length;
   view.innerHTML = `
     <section class="hero">
+      ${artwork}
       <h1>Моя волна</h1>
-      <button class="primary wave-btn" id="wave-start">
-        ${icon(state.mode === 'wave' ? 'rotate' : 'play', 18)}<span>${state.mode === 'wave' ? 'Заново' : 'Слушать'}</span>
-      </button>
+      <div class="row wave-actions ${empty ? 'hidden' : ''}">
+        <button class="primary wave-btn" id="wave-start">
+          ${icon(state.mode === 'wave' ? 'rotate' : 'play', 18)}<span>${state.mode === 'wave' ? 'Заново' : 'Слушать'}</span>
+        </button>
+        <button class="wave-mix" id="mix-start">${icon('heart', 17)} Микс из лайков</button>
+      </div>
+      ${empty ? `<p class="lead">Добавьте первый трек, чтобы запустить волну.</p>
+        <div class="row"><a class="cta" href="#/upload">${icon('plus')} Добавить музыку</a>
+        <a class="link-button" href="#/sources">${icon('headphones')} SoundCloud</a></div>` : ''}
+      <label class="smooth-option">Переход
+        <select id="smooth-transitions" ${smoothSupported ? '' : 'disabled'}>
+          ${Object.entries(transitions).map(([id, preset]) => `<option value="${id}" ${id === (smoothSupported ? transition : 'cut') ? 'selected' : ''}>${preset.title}</option>`).join('')}
+        </select>
+        ${smoothSupported ? '' : 'Устройство не поддерживает сведение'}
+      </label>
       <div id="context-line" class="ctx-line"></div>
     </section>
 
+    <details class="tuning"><summary>Настроить волну</summary>
     <section class="tune">
       <div class="slider">
         <div class="labels"><span>Любимое</span><span>Новое</span></div>
@@ -582,13 +1102,28 @@ async function renderWave() {
       <datalist id="tags">${tags.map((t) => `<option value="${esc(t.tag)}">${t.count}</option>`).join('')}</datalist>
     </section>
 
+    </details>
     <h2 id="queue-title">Дальше</h2>
     <div id="queue"></div>`;
 
-  $('#wave-start').onclick = startWave;
+  $('#wave-start').onclick = () => startWave();
+  $('#mix-start').onclick = () => startWave('mix');
+  $('#smooth-transitions').onchange = (e) => {
+    cancelMix();
+    setMixStatus(false);
+    transition = e.target.value;
+    try { localStorage.setItem('neyami.transition', transition); } catch { /* private browser */ }
+    prepareMix();
+  };
   $('#discovery').oninput = (e) => saveSettings({ discovery: e.target.value / 100 });
   $('#underground').oninput = (e) => saveSettings({ underground: e.target.value / 100 });
   $('#b-go').onclick = startBridge;
+  if (empty) {
+    $('#queue-title').remove();
+    $('#queue').remove();
+    $('.tuning').hidden = true;
+    return;
+  }
   renderQueue();
   if (!state.profile) {
     api(`/api/wave?count=1&tz=${TZ}`).then((d) => { state.profile = d.profile; renderProfileChips(); }).catch(() => {});
@@ -606,7 +1141,8 @@ function renderProfileChips() {
   const when = c && state.settings?.context !== 0 ? `${c.slot[0].toUpperCase()}${c.slot.slice(1)}` : '';
   line.innerHTML = tags
     ? `${when ? `${when} · ` : ''}${tags} · <a href="#/taste">мой вкус</a>`
-    : 'Слушайте и оценивайте — волна подстроится под вас';
+    : 'Слушайте и оценивайте треки, чтобы настроить волну';
+  if (p.modelSamples) line.append(' · Модель обучена на ' + p.modelSamples + ' треках');
 }
 
 function renderQueue() {
@@ -615,7 +1151,7 @@ function renderQueue() {
   $('#queue-title').textContent = state.mode === 'bridge'
     ? `Мост #${state.bridge.from} → #${state.bridge.to}` : 'Дальше';
   if (!state.queue.length) {
-    el.innerHTML = `<p class="muted">${state.mode ? 'Подбираю…' : 'Нажмите «Моя волна», чтобы начать.'}</p>`;
+    el.innerHTML = `<p class="muted">${state.exhausted ? 'Больше подходящих треков нет.' : (state.mode ? 'Подбираю…' : 'Начните волну или микс.')}</p>`;
     return;
   }
   renderTrackList(el, state.queue, { mode: state.mode });
@@ -630,6 +1166,7 @@ async function startBridge() {
     const data = await api(`/api/wave/bridge?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&length=${length}&tz=${TZ}`);
     if (!data.items.length) return toast('Не нашёл треков с такими тегами');
     if (data.path) toast(`Звук: ${data.path.from} → ${data.path.to}`);
+    invalidateQueue({ clear: true });
     state.bridge = { from, to, length };
     state.mode = 'bridge';
     state.queue = data.items;
@@ -746,6 +1283,7 @@ async function previewAction(act) {
     clearInterval(preview.timer);
     document.removeEventListener('keydown', previewKeys);
     state.cur.preview = false; // дальше это обычное прослушивание
+    invalidateQueue({ clear: true });
     state.mode = 'wave';
     state.queue = preview.items;
     preview.item = null;
@@ -757,7 +1295,7 @@ function previewKeys(e) {
   if (e.target.matches('input, textarea')) return;
   const map = { ArrowLeft: 'no', ArrowRight: 'yes', ArrowDown: 'full' };
   if (map[e.key]) { e.preventDefault(); previewAction(map[e.key]); }
-  if (e.key === ' ') { e.preventDefault(); audio.paused ? audio.play() : audio.pause(); }
+  if (e.key === ' ') { e.preventDefault(); togglePlayback(); }
 }
 
 // ---------- Мой вкус ----------
@@ -833,7 +1371,7 @@ async function renderTaste() {
 
   const setTag = async (tag, action) => {
     await api('/api/taste/tags', { method: 'PUT', body: { tag, action } }).catch((e) => toast(e.message));
-    state.queue = state.mode === 'wave' ? [] : state.queue;
+    if (isWave()) { invalidateQueue({ clear: true }); void refillWave(); }
     state.profile = null;
     renderTaste();
   };
@@ -858,7 +1396,7 @@ async function renderTaste() {
       const v = e.target.checked ? 1 : 0;
       await api('/api/wave/settings', { method: 'PUT', body: { [key]: Boolean(v) } }).catch((er) => toast(er.message));
       if (state.settings) state.settings[key] = v;
-      if (key !== 'private_mode' && state.mode === 'wave') state.queue = [];
+      if (key !== 'private_mode' && isWave()) { invalidateQueue({ clear: true }); void refillWave(); }
       state.profile = null;
       toast(v ? on : off);
     };
@@ -935,51 +1473,67 @@ async function analyzeAudio(file) {
 function renderUpload() {
   if (!requireLogin()) return;
   view.innerHTML = `
-    <h1>Загрузить трек</h1>
-    <p class="lead">Без премодерации и скрытых понижений в выдаче. Удаляем только то, что нарушает закон или чужие права.</p>
+    <h1>Добавить музыку</h1>
+    <p class="lead">Трек будет доступен всем на этом сервере. Загружайте только музыку, которой вправе делиться.</p>
     <form class="form card" id="up">
-      <label>Аудиофайл (mp3, ogg, opus, wav, flac, m4a — до 100 МБ)<input type="file" name="file" accept="audio/*" required></label>
+      <label>Выберите один или несколько аудиофайлов до 100 МБ каждый<input type="file" name="file" accept="audio/*" multiple required></label>
       <label>Название<input type="text" name="title" maxlength="200" required></label>
       <label>Теги — через запятую или пробел (жанр, настроение, темп)<input type="text" name="tags" placeholder="lofi, ночь, chill"></label>
       <label>Описание<textarea name="description" rows="3" maxlength="5000"></textarea></label>
       <label class="switch"><input type="checkbox" name="explicit"><span>Отметка 18+ — слушатели сами решают, скрывать ли такое</span></label>
       <div class="progress"><div id="up-bar"></div></div>
       <div class="muted" id="up-status"></div>
-      <button class="primary">Опубликовать</button>
+      <button class="primary">Добавить</button>
     </form>`;
   const form = $('#up');
+  const title = file => file.name.replace(/\.[^.]+$/, '').slice(0, 200);
+  const status = $('#up-status');
+  const bar = $('#up-bar');
   form.file.onchange = () => {
-    const f = form.file.files[0];
-    if (f && !form.title.value) form.title.value = f.name.replace(/\.[^.]+$/, '');
+    const files = form.file.files;
+    form.title.disabled = files.length > 1;
+    form.title.value = files.length === 1 ? title(files[0]) : '';
+    form.title.placeholder = files.length > 1 ? 'По имени каждого файла' : '';
+    status.textContent = '';
+    bar.style.width = '0%';
   };
-  form.onsubmit = async (e) => {
+  form.onsubmit = async e => {
     e.preventDefault();
-    const file = form.file.files[0];
-    if (!file) return;
-    const status = $('#up-status');
-    status.textContent = 'Анализирую звук: темп, энергия, дроп…';
-    let info = { duration: null, peak: null };
-    try { info = await analyzeAudio(file); } catch { /* браузер не смог декодировать — не страшно */ }
-    const params = new URLSearchParams({
-      title: form.title.value, tags: form.tags.value, description: form.description.value,
-      explicit: form.explicit.checked ? '1' : '0',
-    });
-    if (info.duration) params.set('duration', info.duration.toFixed(2));
-    if (info.peak != null) params.set('peak', info.peak.toFixed(1));
-    if (info.features) params.set('features', JSON.stringify(info.features));
-    status.textContent = 'Загрузка…';
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/tracks?${params}`);
-    xhr.setRequestHeader('Content-Type', file.type || 'audio/mpeg');
-    xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) $('#up-bar').style.width = `${(ev.loaded / ev.total) * 100}%`; };
-    xhr.onload = () => {
-      const data = JSON.parse(xhr.responseText || '{}');
-      if (xhr.status >= 300) { status.textContent = data.error || 'Ошибка загрузки'; return; }
-      toast('Опубликовано');
-      location.hash = `#/u/${encodeURIComponent(state.me.username)}`;
-    };
-    xhr.onerror = () => { status.textContent = 'Сеть недоступна'; };
-    xhr.send(file);
+    const files = [...form.file.files];
+    const user = state.me;
+    if (!files.length || form.file.disabled) return;
+    const common = { tags: form.tags.value, description: form.description.value, explicit: form.explicit.checked ? '1' : '0' };
+    const custom = form.title.value;
+    for (const field of form.elements) field.disabled = true;
+    const errors = [];
+    for (const [i, file] of files.entries()) {
+      if (!form.isConnected || state.me !== user) return;
+      status.textContent = `${i + 1} из ${files.length} · ${file.name}`;
+      try {
+        if (file.size > 100 * 1024 * 1024) throw new Error('Больше 100 МБ');
+        const info = await analyzeAudio(file).catch(() => null);
+        if (!form.isConnected || state.me !== user) return;
+        const params = new URLSearchParams({ ...common, title: files.length === 1 ? custom : title(file) });
+        if (info?.duration) params.set('duration', info.duration.toFixed(2));
+        if (info?.peak != null) params.set('peak', info.peak.toFixed(1));
+        if (info?.features) params.set('features', JSON.stringify(info.features));
+        const response = await fetch('/api/tracks?' + params, {
+          method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file,
+        });
+        if (!response.ok) throw new Error((await response.json()).error || 'Ошибка загрузки');
+      } catch (error) { errors.push(file.name + ' — ' + error.message); }
+      bar.style.width = (i + 1) / files.length * 100 + '%';
+    }
+    if (!form.isConnected || state.me !== user) return;
+    state.profile = null;
+    if (errors.length) {
+      for (const field of form.elements) field.disabled = false;
+      form.reset();
+      status.textContent = `Добавлено ${files.length - errors.length} из ${files.length}. ${errors.join(' · ')}`;
+      return;
+    }
+    toast('Добавлено треков · ' + files.length);
+    location.hash = '#/u/' + encodeURIComponent(user.username);
   };
 }
 
@@ -987,30 +1541,42 @@ function renderUpload() {
 function renderLogin() {
   view.innerHTML = `
     <div class="auth">
-    <h1>Добро пожаловать</h1>
-    <p class="lead">Войдите или создайте аккаунт — это займёт секунду.</p>
+    <h1>Вход в NEYAMI</h1>
+    <p class="lead">Создайте локальный профиль или войдите в свой. SoundCloud подключается отдельно.</p>
     <form class="form card" id="auth">
-      <label>Имя<input type="text" name="username" autocomplete="username" required></label>
-      <label>Пароль<input type="password" name="password" autocomplete="current-password" required minlength="8"></label>
+      <label>Имя<input type="text" name="username" autocomplete="username" required maxlength="32" placeholder="От 3 символов"></label>
+      <label>Пароль<input type="password" name="password" autocomplete="current-password" required minlength="8" placeholder="Минимум 8 символов"></label>
       <div class="row">
         <button class="primary" data-mode="login">Войти</button>
         <button data-mode="register">Создать аккаунт</button>
       </div>
-      <div class="muted" id="auth-err"></div>
+      <div role="alert" id="auth-err"></div>
     </form>
     </div>`;
   $('#auth').onsubmit = async (e) => {
     e.preventDefault();
     const mode = e.submitter?.dataset.mode ?? 'login';
+    const form = e.target;
+    const errBox = form.querySelector('#auth-err');
+    if (form.dataset.busy) return;
+    form.dataset.busy = '1';
+    for (const button of form.querySelectorAll('button')) button.disabled = true;
+    errBox.textContent = '';
     try {
       const { user } = await api(`/api/${mode}`, {
         method: 'POST', body: { username: e.target.username.value, password: e.target.password.value },
       });
+      if ((await api('/api/me')).user?.id !== user.id) throw new Error('Сессия не сохранилась. Разрешите cookies для этого адреса.');
       state.me = user;
       state.settings = null;
       renderAccount();
-      location.hash = '#/wave';
-    } catch (err) { $('#auth-err').textContent = err.message; }
+      location.hash = returnRoute || '#/wave';
+      returnRoute = null;
+    } catch (err) { errBox.textContent = err.message; }
+    finally {
+      delete form.dataset.busy;
+      for (const button of form.querySelectorAll('button')) button.disabled = false;
+    }
   };
 }
 
@@ -1024,13 +1590,20 @@ function renderAccount() {
       <span class="avatar">${esc(state.me.username.slice(0, 1).toUpperCase())}</span><span>${esc(state.me.username)}</span></a>
     <button id="logout" class="icon-btn" title="Выйти">${icon('logout')}</button>`;
   $('#logout').onclick = async () => {
+    invalidateQueue({ clear: true });
     leaveCurrent(); // сначала отправляем итог прослушивания, пока сессия ещё жива
     audio.pause();
-    await api('/api/logout', { method: 'POST' }).catch(() => {});
+    await window.neyamiDesktopSoundCloud?.reset().catch(() => {});
+    try { await api('/api/logout', { method: 'POST' }); }
+    catch { toast('Нет связи. Выход не завершён.'); return; }
+    clearTimeout(settingsTimer);
+    pendingSettings = {};
+    returnRoute = null;
     Object.assign(state, { me: null, cur: null, queue: [], mode: null, settings: null, profile: null });
     renderPlayer();
     renderAccount();
-    location.hash = '#/wave';
+    if (location.hash === '#/wave') void router();
+    else location.hash = '#/wave';
   };
 }
 
@@ -1038,6 +1611,13 @@ $('#search').onsubmit = (e) => {
   e.preventDefault();
   const q = e.target.q.value.trim();
   if (!q) return;
+  if (permalink(q)) {
+    cloudLink = permalink(q);
+    e.target.reset();
+    if (location.hash === '#/sources') void renderSources();
+    else location.hash = '#/sources';
+    return;
+  }
   location.hash = q.startsWith('#') ? `#/tag/${encodeURIComponent(q.slice(1))}` : `#/search/${encodeURIComponent(q)}`;
 };
 
@@ -1055,7 +1635,7 @@ addEventListener('pagehide', () => {
 window.addEventListener('hashchange', router);
 // Офлайн-оболочка и установка как приложения (работает на https и на localhost)
 if ('serviceWorker' in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/sw.js', { type: 'module' }).catch(() => {});
 }
 
 // Запуск. Если сервер недоступен (компьютер выключен, другой Wi-Fi) — не делаем вид,
@@ -1069,7 +1649,12 @@ async function boot() {
     state.me = user ?? null;
   } catch {
     $('#offline').classList.remove('hidden');
-    if (!booted) view.innerHTML = '<p class="muted">Ждём сервер NEYAMI…</p>';
+    if (!booted) {
+      booted = true;
+      renderAccount();
+      if (location.hash === '#/saved') void renderSaved();
+      else location.hash = '#/saved';
+    }
     retryTimer = setTimeout(boot, 5000);
     return;
   }
@@ -1080,4 +1665,5 @@ async function boot() {
 }
 window.addEventListener('online', boot);
 hydrateIcons();
+if (offlineReady) await savedTracks().catch(() => {});
 boot();
