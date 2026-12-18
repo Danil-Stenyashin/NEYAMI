@@ -25,15 +25,15 @@ export async function toggleSaved(track) {
     saved.delete(track.version);
     return false;
   }
-  if (!/^\w{32}$/.test(track.version) || !Number.isSafeInteger(track.id)) throw new Error('Обновите список треков');
+  if (!/^(\w{32}|sc\d{1,20})$/.test(track.version) || !Number.isSafeInteger(track.id)) throw new Error('Обновите список треков');
   const response = await fetch(key, { cache: 'no-store', redirect: 'error' });
   if (response.status !== 200 || !response.headers.get('Content-Type')?.startsWith('audio/')) {
     throw new Error('Аудиофайл недоступен');
   }
   const blob = await response.blob();
   // Never save per-user feedback or profile data in the shared device cache.
-  const { id, version, title, artist, tags, explicit, duration, moment } = track;
-  const meta = { id, version, title, artist, tags, explicit, duration, moment };
+  const { id, version, title, artist, tags, explicit, duration, moment, source, link, artwork } = track;
+  const meta = { id, version, title, artist, tags, explicit, duration, moment, source, link, artwork };
   await cache.put(key, new Response(blob, { headers: {
     'Content-Type': blob.type, 'Content-Length': String(blob.size),
     'X-Track': encodeURIComponent(JSON.stringify(meta)),

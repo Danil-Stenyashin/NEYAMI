@@ -1,6 +1,6 @@
 // NEYAMI — настольное приложение (Windows, а также macOS и Linux).
 // Внутри — тот же сервер NEYAMI, окно приложения и значок в трее. Node.js ставить не нужно.
-const { app, BrowserWindow, Tray, Menu, shell, clipboard, nativeImage, nativeTheme, Notification, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, shell, clipboard, nativeImage, nativeTheme, Notification } = require('electron');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -16,7 +16,6 @@ let tray = null;
 let server = null;
 let port = 3000;
 let quitting = false;
-let desktopCloud = null;
 let lan = false;
 
 const previewDir = process.env.NEYAMI_DESKTOP_PROFILE;
@@ -88,51 +87,18 @@ async function start() {
   const dataDir = path.join(app.getPath('userData'), 'data');
   const { createDownloader } = await import('../src/ytdlp.js');
   const { readConfig } = await import('../src/config.js');
-  const { createSoundCloud, readSoundCloudEnv } = await import('../src/soundcloud.js');
   const config = readConfig(path.join(app.isPackaged ? app.getPath('userData') : ROOT, '.env'));
-  const soundCloud = createSoundCloud(readSoundCloudEnv(config));
-  lan = !previewDir && !soundCloud.configured && config.NEYAMI_LAN === '1';
+  lan = !previewDir && config.NEYAMI_LAN === '1';
 
   const { createApp } = await import(pathToFileURL(path.join(ROOT, 'src', 'server.js')).href);
   port = previewDir ? previewPort : await findPort();
-  const embedded = soundCloud.origin === 'http://127.0.0.1:' + port;
-  server = createApp({ dataDir, soundCloud, desktopBrokerEnabled: embedded,
-    downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined) });
+  server = createApp({ dataDir, downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined),
+    cacheMb: Number(config.NEYAMI_CACHE_MB) || undefined });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, bindAddress(), () => { port = server.address().port; resolve(); });
   });
   console.log(`NEYAMI: http://localhost:${port}`);
-  const { desktopSoundCloud } = await import('./soundcloud-controller.mjs');
-  const localOrigin = () => 'http://localhost:' + port;
-  desktopCloud = desktopSoundCloud({
-    brokerOrigin: config.NEYAMI_SOUNDCLOUD_BROKER_ORIGIN || (embedded ? soundCloud.origin : null),
-    allowDev: (!config.NEYAMI_SOUNDCLOUD_BROKER_ORIGIN && embedded) || config.NEYAMI_SOUNDCLOUD_ALLOW_HTTP_LOOPBACK === '1',
-    getPrincipal: async () => {
-      if (!win || win.isDestroyed()) return null;
-      const [cookie] = await win.webContents.session.cookies.get({ url: localOrigin(), name: 'sid' });
-      if (!cookie || !/^[A-Za-z0-9_-]{43}$/.test(cookie.value)) return null;
-      const response = await fetch('http://127.0.0.1:' + port + '/api/me', {
-        headers: { Cookie: 'sid=' + cookie.value }, redirect: 'error', signal: AbortSignal.timeout(1500),
-      });
-      const { user } = await response.json();
-      return response.ok && user ? { id: user.id, sid: cookie.value } : null;
-    },
-    openBrowser: (url) => shell.openExternal(url),
-    onLinked: () => { if (!quitting) showWindow(); },
-  });
-  for (const method of ['status', 'begin', 'open', 'cancel', 'items', 'disconnect', 'reset']) {
-    ipcMain.handle('neyami:desktop-soundcloud:' + method, (event, ...args) => {
-      if (!win || win.isDestroyed() || event.sender !== win.webContents ||
-          event.senderFrame !== win.webContents.mainFrame || new URL(event.senderFrame.url).origin !== localOrigin()) {
-        throw new Error('Вызов не из окна NEYAMI.');
-      }
-      return desktopCloud[method](...args);
-    });
-  }
-  app.once('before-quit', () => desktopCloud?.close());
-
-
   createTray();
   // При автозапуске вместе с Windows стартуем в трей, без окна
   if (!process.argv.includes('--hidden')) createWindow();
@@ -152,14 +118,13 @@ function createWindow() {
     height: 820,
     minWidth: 380,
     minHeight: 560,
-    title: previewDir ? 'NEYAMI Preview: вход через браузер' : 'NEYAMI',
+    title: previewDir ? 'NEYAMI Preview' : 'NEYAMI',
     icon: ICON,
     show: false,
     autoHideMenuBar: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#262624' : '#faf9f5',
     webPreferences: {
       contextIsolation: true,
-      preload: path.join(__dirname, 'soundcloud-preload.cjs'),
       sandbox: true,
       backgroundThrottling: false, // музыка не должна запинаться в свёрнутом окне
       autoplayPolicy: 'no-user-gesture-required',

@@ -23,3 +23,23 @@ test('огибающая соответствует энергии и прове
   assert.equal(sanitizeFeatures(f, { includeWaveform: false }).waveform, undefined);
   assert.equal(sanitizeFeatures({ ...f, waveform: ['0.1', ...f.waveform.slice(1)] }).waveform, undefined);
 });
+
+test('DJ: переход заканчивается там, где кончается звук, а следующий трек начинается без тишины', async () => {
+  const { planMix, audibleBounds, tempoGap, transitions } = await import('../public/crossfade.js');
+  const wave = (from, to) => Array.from({ length: 96 }, (_, i) => (i >= from && i < to ? .8 : .01));
+  assert.deepEqual(audibleBounds(wave(0, 96), 192), { start: 0, end: 192 });
+  const out = { features: { bpm: 124, energy: .6, waveform: wave(0, 84) } }; // последние 12 точек — тишина
+  const inc = { features: { bpm: 125, energy: .65, waveform: wave(3, 96) } }; // 3 точки тишины в начале
+  const plan = planMix(out, inc, transitions.auto, 192, 192);
+  assert.equal(plan.seconds, 12, 'близкий темп — долгое сведение');
+  assert.ok(Math.abs(plan.endAt - (168 + .4)) < 1e-9);
+  assert.ok(Math.abs(plan.startAt - (6 - .3)) < 1e-9);
+  const far = planMix(out, { features: { bpm: 90, energy: .1, waveform: wave(0, 96) } }, transitions.auto, 192, 192);
+  assert.equal(far.seconds, 5, 'разная энергия — коротко');
+  assert.equal(planMix({}, {}, transitions.club, 200, 200).seconds, 6);
+  assert.equal(planMix({}, {}, transitions.auto, 200, 200).seconds, 6, 'без анализа звука — средняя длина');
+  assert.ok(tempoGap(87, 174) < .01, 'вдвое быстрее — тот же темп');
+  // точка окончания учитывается при старте перехода
+  assert.equal(remainingFade({ duration: 192, currentTime: 160, playbackRate: 1 }, 12, 168.4).toFixed(1), '8.4');
+  assert.equal(remainingFade({ duration: 192, currentTime: 150, playbackRate: 1 }, 12, 168.4), 0);
+});

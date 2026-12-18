@@ -113,6 +113,32 @@ CREATE TABLE IF NOT EXISTS taste_forgotten (
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (user_id, track_id)
 );
+
+-- SoundCloud: «похожие треки» от SoundCloud — главный источник кандидатов для волны
+CREATE TABLE IF NOT EXISTS sc_related (
+  track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  related_id  INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  rank        INTEGER NOT NULL,
+  PRIMARY KEY (track_id, related_id)
+);
+CREATE TABLE IF NOT EXISTS sc_expanded (
+  track_id    INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+  fetched_at  INTEGER NOT NULL
+);
+-- Профиль SoundCloud слушателя: только публичная ссылка, без пароля и токенов
+CREATE TABLE IF NOT EXISTS sc_links (
+  user_id     INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  slug        TEXT NOT NULL,
+  sc_user_id  INTEGER NOT NULL,
+  name        TEXT NOT NULL DEFAULT '',
+  synced_at   INTEGER NOT NULL DEFAULT 0
+);
+-- Какие лайки уже пришли из SoundCloud: снятый в NEYAMI лайк при синхронизации не вернётся
+CREATE TABLE IF NOT EXISTS sc_imported (
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, track_id)
+);
 `;
 
 // Колонки, добавленные после первой версии: досоздаём их в уже существующих базах
@@ -121,6 +147,16 @@ const MIGRATIONS = [
   ['tracks', 'source_url', 'TEXT'],
   ['tracks', 'features', 'TEXT'],
   ['wave_settings', 'context', 'INTEGER NOT NULL DEFAULT 1'],
+  // треки SoundCloud: артист и обложка свои, файл появляется в кеше при первом прослушивании
+  ['tracks', 'sc_id', 'INTEGER'],
+  ['tracks', 'sc_user_id', 'INTEGER'],
+  ['tracks', 'artist_name', 'TEXT'],
+  ['tracks', 'artwork', 'TEXT'],
+  ['tracks', 'ext_plays', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tracks', 'wave_ok', 'INTEGER NOT NULL DEFAULT 1'],
+  ['tracks', 'preview', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tracks', 'drm', 'INTEGER NOT NULL DEFAULT 0'],
+  ['wave_settings', 'start_tags', "TEXT NOT NULL DEFAULT ''"],
 ];
 
 export function openDb(file) {
@@ -130,6 +166,7 @@ export function openDb(file) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
     if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS tracks_sc ON tracks(sc_id) WHERE sc_id IS NOT NULL');
   return db;
 }
 

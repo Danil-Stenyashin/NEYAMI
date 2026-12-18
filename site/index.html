@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEYAMI — весь SoundCloud и волна, которая знает ваш вкус</title>
+<meta name="description" content="Спокойный музыкальный плеер для Windows и браузера: весь открытый SoundCloud без входа, DJ-переходы между треками и волна рекомендаций, которая объясняет свой выбор.">
+<meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:title" content="NEYAMI — весь SoundCloud и волна, которая знает ваш вкус">
+<meta property="og:description" content="Поиск и ссылки SoundCloud без входа, DJ-переходы и рекомендации, которые объясняют свой выбор. Для Windows и браузера.">
+<meta property="og:image" content="https://danil-stenyashin.github.io/NEYAMI/home.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>
+:root {
+  --bg: #faf9f5; --surface: #fff; --surface-2: #f0eee6; --border: #e6e3d9;
+  --text: #1f1e1d; --muted: #75736b; --faint: #a9a69c;
+  --accent: #c96442; --accent-hover: #b4553a; --accent-soft: #f3e4dc; --on-accent: #fff;
+  --shadow: 0 1px 2px rgba(31, 30, 29, .04), 0 12px 40px rgba(31, 30, 29, .08);
+  --serif: ui-serif, "Iowan Old Style", "Sitka Text", Charter, Georgia, "Times New Roman", serif;
+  --sans: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #262624; --surface: #30302e; --surface-2: #3a3936; --border: #3e3d39;
+    --text: #f2f0e8; --muted: #a8a59b; --faint: #75736b;
+    --accent: #d97757; --accent-hover: #e48a6c; --accent-soft: #4a3229; --on-accent: #1f1e1d;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .2), 0 12px 40px rgba(0, 0, 0, .3);
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+a:hover { color: var(--accent); }
+h1, h2, h3 { font-family: var(--serif); font-weight: 500; letter-spacing: -.01em; margin: 0; }
+p { margin: 0; }
+.wrap { width: min(1080px, 100% - 48px); margin: 0 auto; }
+
+.top { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+.brand { display: flex; align-items: center; gap: 10px; font: 24px var(--serif); text-decoration: none; }
+.brand img { width: 30px; height: 30px; border-radius: 8px; }
+.top nav { display: flex; gap: 26px; font-size: 15px; color: var(--muted); }
+.top nav a { text-decoration: none; }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); align-items: center; gap: 32px; padding: 64px 0 60px; }
+.hero h1 { font-size: clamp(40px, 5.6vw, 68px); line-height: 1.04; }
+.lead { margin-top: 22px; max-width: 32em; font-size: 19px; color: var(--muted); }
+.wave { order: 2; color: var(--accent); }
+.wave svg { width: 100%; display: block; }
+
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 34px; }
+.btn { display: inline-flex; align-items: center; gap: 10px; padding: 14px 24px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text); font: 500 16px var(--sans); text-decoration: none; transition: background .15s, border-color .15s; }
+.btn:hover { color: var(--text); border-color: var(--faint); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--on-accent); }
+.btn svg { width: 18px; height: 18px; flex: none; }
+.btn small { font-weight: 400; opacity: .75; }
+.not-win .btn.win { order: 2; }
+.meta { margin-top: 16px; font-size: 14px; color: var(--faint); }
+
+.shot { margin: 8px 0 0; }
+.shot img { display: block; width: 100%; height: auto; border-radius: 14px; border: 1px solid var(--border); box-shadow: var(--shadow); }
+
+section { padding: 96px 0 0; }
+section > h2 { font-size: clamp(30px, 3.6vw, 40px); }
+.sub { margin-top: 10px; color: var(--muted); max-width: 40em; }
+
+.features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 44px 40px; margin-top: 44px; }
+.features h3 { font-size: 22px; margin-bottom: 8px; display: flex; align-items: center; gap: 10px; }
+.features h3 svg { width: 20px; height: 20px; color: var(--accent); flex: none; }
+.features p { color: var(--muted); }
+
+.steps { list-style: none; padding: 0; margin: 40px 0 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; counter-reset: step; }
+.steps li { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 26px 26px 28px; counter-increment: step; }
+.steps li::before { content: counter(step); display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent); font: 18px var(--serif); margin-bottom: 18px; }
+.steps b { display: block; font-weight: 600; margin-bottom: 6px; }
+.steps p { color: var(--muted); font-size: 15px; }
+.note { margin-top: 20px; font-size: 14px; color: var(--muted); max-width: 52em; }
+
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; margin-top: 36px; align-items: start; }
+.split p + p { margin-top: 12px; }
+.split p { color: var(--muted); }
+pre { margin: 0; padding: 20px 22px; background: var(--surface-2); border-radius: 14px; overflow-x: auto; font: 14px/1.7 var(--mono); }
+code { font-family: var(--mono); font-size: .92em; }
+p code { background: var(--surface-2); padding: 2px 6px; border-radius: 6px; }
+
+.faq { margin-top: 28px; border-top: 1px solid var(--border); }
+.faq details { border-bottom: 1px solid var(--border); padding: 18px 0; }
+.faq summary { cursor: pointer; font-weight: 500; list-style: none; display: flex; justify-content: space-between; gap: 20px; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: '+'; color: var(--faint); font-size: 20px; line-height: 1; }
+.faq details[open] summary::after { content: '−'; }
+.faq details p { margin-top: 10px; color: var(--muted); max-width: 50em; }
+
+footer { margin-top: 110px; padding: 30px 0 48px; border-top: 1px solid var(--border); color: var(--faint); font-size: 14px; display: flex; flex-wrap: wrap; gap: 12px 28px; justify-content: space-between; }
+footer p { max-width: 44em; }
+footer nav { display: flex; gap: 22px; }
+
+@media (max-width: 900px) {
+  .features, .steps { grid-template-columns: 1fr 1fr; }
+  .split { grid-template-columns: 1fr; }
+  .hero { grid-template-columns: 1fr; gap: 8px; padding-top: 32px; }
+  .wave { order: 0; width: min(100%, 380px); margin: 0 auto; }
+}
+@media (max-width: 620px) {
+  .wrap { width: calc(100% - 36px); }
+  .top nav a:not(:last-child) { display: none; }
+  .lead { font-size: 17px; }
+  .features, .steps { grid-template-columns: 1fr; }
+  .btn { width: 100%; justify-content: center; }
+  section { padding-top: 72px; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.svg" alt="">neyami</a>
+    <nav>
+      <a href="#features">Возможности</a>
+      <a href="#start">Как начать</a>
+      <a href="https://github.com/Danil-Stenyashin/NEYAMI">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="wave" aria-hidden="true"></div>
+      <div>
+      <h1>Весь SoundCloud. Волна, которая знает ваш вкус.</h1>
+      <p class="lead">Спокойный музыкальный плеер для Windows и браузера. Ищите и слушайте открытый каталог SoundCloud без входа, сводите треки как DJ и получайте рекомендации, которые объясняют свой выбор.</p>
+      <div class="actions">
+        <a class="btn primary win" href="https://github.com/Danil-Stenyashin/NEYAMI/releases/latest/download/NEYAMI-Setup.exe">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 20h14"/></svg>
+          Скачать для Windows <small>x64</small>
+        </a>
+        <a class="btn web" href="https://github.com/Danil-Stenyashin/NEYAMI/releases/latest/download/NEYAMI-Web.zip">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.4 3.4 5.2 3.4 8.5s-1.1 6.1-3.4 8.5c-2.3-2.4-3.4-5.2-3.4-8.5S9.7 5.9 12 3.5Z"/></svg>
+          Веб-версия <small>macOS и Linux</small>
+        </a>
+      </div>
+      <p class="meta" id="release">Бесплатно и с открытым кодом · Windows 10 и 11</p>
+      </div>
+    </div>
+
+    <figure class="shot">
+      <picture>
+        <source srcset="home-dark.png" media="(prefers-color-scheme: dark)">
+        <img src="home.png" width="2440" height="1560" alt="NEYAMI: «Моя волна» с причинами выбора под каждым треком и плеер с переходом Авто-DJ">
+      </picture>
+    </figure>
+
+    <section id="features">
+      <h2>Удобнее, чем просто слушать</h2>
+      <p class="sub">Всё, что нужно для музыки каждый день, и ничего лишнего.</p>
+      <div class="features">
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>Весь SoundCloud</h3>
+          <p>Ищите по названию или вставьте ссылку на трек, плейлист или артиста. Ключи разработчика, регистрация и пароль не нужны.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 11v2"/></svg>Волна учится на вас</h3>
+          <p>Лайки, пропуски, дослушивания, похожие треки SoundCloud и звучание: темп, энергия, яркость. Под каждым треком написано, почему он в очереди.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3.5c4 0 6 10 11 10H21M3 17h3.5c1.6 0 2.8-1.6 3.9-3.6M13.6 9.6C14.7 8 15.9 7 17.5 7H21"/></svg>DJ-переходы</h3>
+          <p>Авто-DJ находит тишину в конце трека и подбирает длину сведения по темпу. Или выберите свой: без перехода, плавный, DJ на 6 или 12 секунд.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 20s-7.5-4.4-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.6-7.5 10-7.5 10Z"/></svg>Ваши лайки с собой</h3>
+          <p>Вставьте ссылку на свой профиль SoundCloud: лайки и плейлисты появятся в NEYAMI и сразу станут основой волны.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 20h14"/></svg>Без сети</h3>
+          <p>Прослушанные треки хранятся в кеше на диске и включаются мгновенно. Любимые можно сохранить на устройство и слушать офлайн.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/></svg>Вкус под контролем</h3>
+          <p>«Мой вкус» показывает всё, что волна знает о вас. Попросите больше джаза, уберите жанр или заставьте забыть случайный лайк.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 17c3-8 6-8 9 0s6 8 9 0"/></svg>Мост между жанрами</h3>
+          <p>От lo-fi к drum and bass за восемь треков: волна сама проложит плавный маршрут и доберёт нужную музыку из SoundCloud.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>Своя музыка</h3>
+          <p>Добавьте файлы с компьютера. Они играют в волне вместе с SoundCloud и учитываются в рекомендациях.</p>
+        </article>
+        <article>
+          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>Данные у вас</h3>
+          <p>История и вкус хранятся в базе на вашем компьютере. Можно отключить запоминание прослушиваний одним переключателем.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="start">
+      <h2>Как начать</h2>
+      <ol class="steps">
+        <li><b>Скачайте установщик</b><p>Откройте NEYAMI-Setup.exe. Всё нужное уже внутри, приложение запустится само.</p></li>
+        <li><b>Выберите пару жанров</b><p>Волна начнётся сразу. На своём компьютере регистрация не нужна.</p></li>
+        <li><b>Добавьте свой профиль</b><p>В разделе SoundCloud вставьте ссылку на профиль, чтобы перенести лайки и плейлисты.</p></li>
+      </ol>
+      <p class="note">У установщика нет цифровой подписи, поэтому Windows может показать окно «Система Windows защитила ваш компьютер». Нажмите «Подробнее», затем «Выполнить в любом случае». Контрольные суммы SHA-256 лежат на <a href="https://github.com/Danil-Stenyashin/NEYAMI/releases/latest">странице выпуска</a>.</p>
+    </section>
+
+    <section id="web">
+      <h2>macOS, Linux и свой сервер</h2>
+      <div class="split">
+        <div>
+          <p>Веб-версии нужен только <a href="https://nodejs.org/">Node.js 24 LTS</a>. Распакуйте архив и запустите <code>./start.sh</code> на macOS и Linux или <code>NEYAMI.cmd</code> на Windows. NEYAMI откроется в браузере по адресу <code>localhost:3000</code>.</p>
+          <p>Ту же версию можно поставить на VPS и слушать с телефона. Как настроить HTTPS и доступ, описано в <a href="https://github.com/Danil-Stenyashin/NEYAMI#свой-сервер">README</a>.</p>
+        </div>
+        <pre><code>git clone https://github.com/Danil-Stenyashin/NEYAMI
+cd NEYAMI
+npm start</code></pre>
+      </div>
+    </section>
+
+    <section id="faq">
+      <h2>Вопросы</h2>
+      <div class="faq">
+        <details>
+          <summary>Нужен ли аккаунт SoundCloud?</summary>
+          <p>Нет. NEYAMI слушает открытый каталог SoundCloud так же, как сайт без входа. Чтобы перенести лайки, достаточно ссылки на ваш публичный профиль. Пароль не нужен.</p>
+        </details>
+        <details>
+          <summary>Почему некоторые треки не играют?</summary>
+          <p>Официальные релизы крупных лейблов SoundCloud разрешает слушать только в своём приложении. NEYAMI помечает их «только в SoundCloud» и открывает на сайте, а в волну они не попадают. Треки, которые целиком доступны лишь по подписке Go+, играют 30-секундным фрагментом с пометкой «превью». Если трек закрыт в вашей стране, NEYAMI сразу включит следующий.</p>
+        </details>
+        <details>
+          <summary>Сколько места занимает кеш?</summary>
+          <p>До 3 ГБ на диске. Когда место заканчивается, давно не звучавшие треки удаляются сами. Предел меняется настройкой <code>NEYAMI_CACHE_MB</code>.</p>
+        </details>
+        <details>
+          <summary>Как работает Авто-DJ?</summary>
+          <p>NEYAMI анализирует звук каждого трека: громкость, темп и энергию. Переход начинается, когда заканчивается музыка, а не тишина в конце файла. Он длится дольше, если темпы близки, и короче, если треки сильно отличаются по энергии.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>NEYAMI — независимый проект с открытым кодом и не связан с SoundCloud. Права на музыку принадлежат её авторам.</p>
+    <nav>
+      <a href="https://github.com/Danil-Stenyashin/NEYAMI">Исходный код</a>
+      <a href="https://github.com/Danil-Stenyashin/NEYAMI/releases">Все выпуски</a>
+    </nav>
+  </footer>
+</div>
+
+<script>
+// Те же линии, что на главной NEYAMI
+(() => {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 500 220');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  for (let i = 0; i < 44; i++) {
+    const t = i / 43;
+    let d = '';
+    for (let j = 0; j <= 160; j++) {
+      const x = j / 160;
+      const amp = Math.sin(Math.PI * x) ** .86;
+      const y = 110 + amp * (56 * Math.sin(8 * x - 2.4 * t) + 32 * Math.sin(13 * x + 3 * t) + 62 * (t - .5));
+      d += (j ? 'L' : 'M') + (x * 500).toFixed(1) + ' ' + y.toFixed(1);
+    }
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    path.setAttribute('opacity', (.36 + .6 * t).toFixed(2));
+    svg.append(path);
+  }
+  document.querySelector('.wave').append(svg);
+})();
+
+// Не Windows — первой предлагаем веб-версию
+(() => {
+  const platform = navigator.userAgentData?.platform || navigator.platform || '';
+  const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+  if (platform && !/Win/i.test(platform) && !mobile) {
+    document.body.classList.add('not-win');
+    document.querySelector('.btn.win').classList.remove('primary');
+    document.querySelector('.btn.web').classList.add('primary');
+  }
+})();
+
+// Номер и дата последнего выпуска
+fetch('https://api.github.com/repos/Danil-Stenyashin/NEYAMI/releases/latest')
+  .then((r) => (r.ok ? r.json() : null))
+  .then((rel) => {
+    if (!rel?.tag_name) return;
+    const setup = (rel.assets || []).find((a) => a.name === 'NEYAMI-Setup.exe');
+    const date = new Date(rel.published_at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+    const parts = ['Версия ' + rel.tag_name.replace(/^v/, ''), date];
+    if (setup) parts.push('установщик ' + Math.round(setup.size / 1048576) + '\u00a0МБ');
+    document.getElementById('release').textContent = parts.join(' · ') + ' · бесплатно и с открытым кодом';
+  })
+  .catch(() => {});
+</script>
+</body>
+</html>

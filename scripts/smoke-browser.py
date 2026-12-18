@@ -67,8 +67,8 @@ with sync_playwright() as pw:
         def wait_overlap():
             wait_until(f"({active}).every(a => a.uri && !a.paused && a.gain > .03 && a.gain < .98)", timeout=6000)
 
-        expect(page.locator('#smooth-transitions')).to_be_enabled()
-        page.locator('#smooth-transitions').select_option('smooth')
+        expect(page.locator('#p-transition')).to_be_enabled()
+        page.locator('#p-transition').select_option('smooth')
         expected = page.locator('#queue .track .title').first.inner_text().strip()
         move_to_tail()
         wait_overlap()
@@ -80,7 +80,9 @@ with sync_playwright() as pw:
         expect(page.locator('#p-title')).to_have_text(expected, timeout=6000)
         running = [a for a in page.evaluate(active) if not a['paused']]
         assert len(running) == 1 and running[0]['time'] > 1 and running[0]['gain'] == 1, running
-        assert not any(e.get('type') in {'skip', 'complete'} for e in events), events
+        # сведение в конце трека засчитывается как «дослушал», пропуском оно не считается
+        assert not any(e.get('type') == 'skip' for e in events), events
+        assert any(e.get('type') == 'complete' for e in events), events
         assert queries, 'No mix API call'
 
         # A pause during the mix stops both; the selected track remains the same.
@@ -91,7 +93,7 @@ with sync_playwright() as pw:
         expect(page.locator('#p-title')).to_have_text(expected)
         assert any(a['uri'] and a['gain'] == 1 for a in page.evaluate(active))
 
-        page.locator('#smooth-transitions').select_option('cut')
+        page.locator('#p-transition').select_option('cut')
         page.locator('#p-toggle').click()
         next_title = page.locator('#queue .track .title').first.inner_text().strip()
         expect(page.locator('#p-title')).to_have_text(next_title, timeout=6500)
