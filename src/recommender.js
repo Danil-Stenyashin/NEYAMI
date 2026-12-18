@@ -188,7 +188,7 @@ export function applyTagOverrides(tagProfile, overrides = new Map()) {
 export function buildContext({
   userId, tracks, events = [], reactions = [], allLikes = [], stats = new Map(),
   follows = new Set(), settings = {}, tagOverrides = new Map(), exclude = new Set(), now = Date.now(),
-  tzOffset = 0, includeOwn = false,
+  tzOffset = 0, includeOwn = false, related = new Map(), startTags = [],
 }) {
   const trackById = new Map(tracks.map((t) => [t.id, t]));
   const { signal, heard } = buildUserSignals({ events, reactions, now });
@@ -219,13 +219,15 @@ export function buildContext({
   const popRaw = new Map();
   for (const t of tracks) {
     const s = stats.get(t.id) ?? {};
-    const v = Math.log1p((s.likes ?? 0) * 3 + (s.completes ?? 0) + (s.plays ?? 0) * 0.2);
+    // своя статистика плюс прослушивания на SoundCloud (в логарифме, чтобы миллионы не задавили всё)
+    const v = Math.log1p((s.likes ?? 0) * 3 + (s.completes ?? 0) + (s.plays ?? 0) * 0.2) + (t.ext_plays > 0 ? 0.6 * Math.log10(1 + t.ext_plays) : 0);
     popRaw.set(t.id, v);
     maxPop = Math.max(maxPop, v);
   }
 
   return {
     userId, tracks, trackById, signal, heard, profile, sound, context, co, likeCount, seeds, popRaw, maxPop, stats, follows,
+    related, seedWeight: new Map(seeds), startTags: new Set(startTags),
     exclude, now, tagOverrides, includeOwn, model: fitPreference(signal, trackById),
     disliked: new Set(reactions.filter((r) => r.value < 0).map((r) => r.track_id)),
     blockedTags: new Set([...tagOverrides].filter(([, a]) => a === 'block').map(([t]) => t)),
@@ -284,8 +286,21 @@ export function scoreTrack(t, ctx, rng = Math.random) {
   parts.artist = profile.artists.get(t.user_id) ?? 0;
   parts.follow = ctx.follows.has(t.user_id) ? 0.35 : 0;
 
-  parts.learned = ctx.model?.predict(t.features) ?? 0;
-  let score = ctx.confidence * (.45 * parts.learned + 1.0 * parts.tags + 0.7 * parts.sound + 0.9 * parts.collab + 0.5 * parts.artist) + parts.follow;
+  // 3б. «Похожие треки» SoundCloud для того, что вам нравится: работает с первого лайка
+  let related = 0;
+  let relatedBest = 0;
+  for (const [seedId, rank] of ctx.related.get(t.id) ?? []) {
+    const w = ctx.seedWeight.get(seedId) ?? 0;
+    if (w <= 0) continue;
+    const v = w / (1 + rank / 8);
+    related += v;
+    if (v > relatedBest) [relatedBest, parts.relatedVia] = [v, seedId];
+  }
+  parts.related = Math.tanh(related / 1.2);
+
+  parts.learned = ctx.model?.predict(t) ?? 0;
+  let score = ctx.confidence * (.45 * parts.learned + 1.0 * parts.tags + 0.7 * parts.sound + 0.9 * parts.collab + 0.5 * parts.artist)
+    + 1.1 * parts.related + parts.follow;
 
   // 4. Качество (байесовская «дослушиваемость») и популярность
   const quality =
@@ -296,7 +311,8 @@ export function scoreTrack(t, ctx, rng = Math.random) {
   score += 0.4 * (1 - 2 * underground) * pop;
 
   // 5. Исследование: свежие и малоизвестные треки получают шанс
-  const plays = s.plays ?? 0;
+  // для треков SoundCloud «малоизвестность» считаем и по их прослушиваниям там
+  const plays = (s.plays ?? 0) + (t.ext_plays > 0 ? 2 * Math.log10(1 + t.ext_plays) : 0);
   const explore = 1 / Math.sqrt(1 + plays);
   const fresh = Math.pow(0.5, Math.max(0, now - t.created_at) / (7 * DAY));
   score += discovery * (0.3 * explore + 0.15 * fresh);
@@ -415,7 +431,7 @@ export function mixWave(params) {
     perArtist.set(t.user_id, (perArtist.get(t.user_id) ?? 0) + 1);
     prev = t;
   }
-  if (start) add(start, 'из ваших лайков');
+  if (start) add(start, 'Из ваших лайков');
   while (result.length < count && pool.length) {
     const hasAlt = prev && pool.some((c) => c.track.user_id !== prev.user_id);
     let pick = null; let best = -Infinity;
@@ -428,7 +444,7 @@ export function mixWave(params) {
     }
     const a = prev?.features; const b = pick.track.features;
     const reason = a && b && a.bpm && b.bpm && tempoDistance(a.bpm, b.bpm) < .24 && Math.abs(a.energy - b.energy) < .25
-      ? 'близко к предыдущему по темпу и энергии' : ownLikes.has(pick.track.id) ? 'из ваших лайков' : null;
+      ? 'Близко к предыдущему по темпу и энергии' : ownLikes.has(pick.track.id) ? 'Из ваших лайков' : null;
     add(pick, reason);
   }
   return { items: result, profile: describeProfile(ctx) };
@@ -524,8 +540,17 @@ function explain(c, ctx) {
   const reasons = [];
   const { track: t, parts } = c;
   const { profile, trackById, follows, boostedTags } = ctx;
+  if (c.own > 0 && !c.lastHeard) reasons.push('Из ваших лайков');
+  // конкретный трек понятнее жанра — «похоже на» идёт первым
+  if (parts.related > 0.15 && parts.relatedVia != null) {
+    const via = trackById.get(parts.relatedVia);
+    if (via) reasons.push(`Похоже на «${via.title}»`);
+  }
   const boosted = t.tags.filter((tag) => boostedTags.has(tag));
-  if (boosted.length) reasons.push(`Вы просили больше ${boosted.map((x) => '#' + x).join(' ')}`);
+  if (boosted.length) {
+    const list = boosted.map((x) => '#' + x).join(' ');
+    reasons.push(boosted.every((x) => ctx.startTags.has(x)) ? `Вы выбрали ${list}` : `Вы просили больше ${list}`);
+  }
   if (parts.tags > 0.2) {
     const liked = t.tags.filter((tag) => !boostedTags.has(tag) && (profile.tags.get(tag) ?? 0) > 0.15).slice(0, 3);
     if (liked.length) reasons.push(`Похоже на то, что вам нравится: ${liked.map((x) => '#' + x).join(' ')}`);
@@ -535,7 +560,7 @@ function explain(c, ctx) {
     const when = `${slotName(ctx.context.target.hour)}${ctx.context.target.weekend ? ' в выходные' : ''}`;
     reasons.push(`Вы часто слушаете такое ${when}`);
   }
-  if (parts.learned > .35) reasons.push('По звучанию ближе к вашим любимым трекам, чем к пропущенным');
+  if (parts.learned > .35) reasons.push('Модель вкуса: ближе к любимому, чем к пропущенному');
   if (parts.sound > 0.45 && t.features) {
     reasons.push(`Звучит в вашем духе: ${describeSound(t.features)}`);
   }
@@ -547,7 +572,7 @@ function explain(c, ctx) {
   else if (parts.artist > 0.3) reasons.push(`Вам нравится ${t.artist}`);
   if (c.lastHeard && c.own > 0 && ctx.now - c.lastHeard >= DAY) reasons.push('Вы любили этот трек — давно не звучал');
   if (!c.lastHeard && c.plays < 5) reasons.push('Свежая находка: его ещё почти никто не слышал');
-  if (!reasons.length && c.pop > 0.6) reasons.push('Популярно у слушателей NEYAMI');
+  if (!reasons.length && c.pop > 0.6) reasons.push(t.ext_plays > 0 ? 'Популярно на SoundCloud' : 'Популярно у слушателей NEYAMI');
   if (!reasons.length) reasons.push('Эксперимент — оцените, и волна станет точнее');
   return reasons.slice(0, 3); // три главные причины — дальше читать уже никто не будет
 }

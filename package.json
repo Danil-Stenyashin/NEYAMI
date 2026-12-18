@@ -1,9 +1,9 @@
 {
   "name": "neyami",
   "productName": "NEYAMI",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "private": true,
-  "description": "NEYAMI — свободный музыкальный сервис с честной и управляемой волной рекомендаций",
+  "description": "NEYAMI — весь SoundCloud, DJ-переходы и волна рекомендаций, которая объясняет свой выбор",
   "type": "module",
   "engines": {
     "node": ">=22.13"

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>NEYAMI</title>
-  <meta name="description" content="Свободная музыка и волна, которая слышит звук и объясняет каждую рекомендацию">
+  <meta name="description" content="Музыкальный плеер: весь SoundCloud, DJ-переходы, офлайн-кеш и волна, которая учится на вашем вкусе">
   <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
   <!-- iPhone: запуск с экрана «Домой» как отдельное приложение -->
@@ -25,18 +25,16 @@
       <a class="brand logo" href="#/wave"><img src="/icons/icon.svg" alt=""><span>neyami</span></a>
       <form id="search" class="search" role="search">
         <span data-icon="search" data-size="16"></span>
-        <input name="q" type="search" placeholder="Поиск или ссылка" aria-label="Поиск треков, артистов и тегов">
+        <input name="q" type="search" placeholder="Поиск или ссылка" aria-label="Поиск по SoundCloud, ссылка на трек, плейлист или профиль">
       </form>
       <nav>
         <a href="#/wave" data-nav="wave"><span data-icon="wave"></span>Моя волна</a>
         <a href="#/sources" data-nav="sources"><span data-icon="headphones"></span>SoundCloud</a>
         <a href="#/quick" data-nav="quick"><span data-icon="zap"></span>Быстрый поиск</a>
-        <a href="#/new" data-nav="new"><span data-icon="clock"></span>Новое</a>
-        <a href="#/following" data-nav="following"><span data-icon="users"></span>Подписки</a>
         <a href="#/likes" data-nav="likes"><span data-icon="heart"></span>Мне нравится</a>
         <a href="#/saved" data-nav="saved"><span data-icon="download"></span>На устройстве</a>
         <a href="#/taste" data-nav="taste"><span data-icon="compass"></span>Мой вкус</a>
-        <a href="#/upload" data-nav="upload"><span data-icon="upload"></span>Загрузить</a>
+        <a href="#/mine" data-nav="mine"><span data-icon="music"></span>Мои треки</a>
       </nav>
       <div id="account" class="account"></div>
     </aside>
@@ -50,6 +48,7 @@
   </div>
 
   <footer id="player" class="player hidden">
+    <img id="p-art" class="p-art" alt="" hidden>
     <div class="p-info">
       <div class="p-title" id="p-title"></div>
       <div class="p-artist" id="p-artist"></div>
@@ -70,7 +69,9 @@
       <span id="p-dur">0:00</span>
     </div>
     <div class="p-reasons" id="p-reasons"></div>
-    <span id="p-mix" class="p-mix hidden" role="status">Плавный переход</span>
+    <label class="p-transition" title="Переход между треками"><span data-icon="mix" data-size="16"></span>
+      <select id="p-transition" aria-label="Переход между треками"></select></label>
+    <span id="p-mix" class="p-mix hidden" role="status">Сведение</span>
   </footer>
 
   <audio id="audio" preload="auto"></audio>

@@ -1,17 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fitPreference } from '../src/preference.js';
-import { permalink } from '../public/cloud.js';
+import { scLink } from '../public/cloud.js';
 import { partial } from '../public/ranges.js';
 import { rampGains, remainingFade } from '../public/crossfade.js';
 import { recommend } from '../src/recommender.js';
 import { readConfig } from '../src/config.js';
 
-test('SC: public links only, tracking stripped', () => {
-  assert.equal(permalink('https://m.soundcloud.com/a/sets/b?utm_source=abc'), 'https://soundcloud.com/a/sets/b');
-  for (const url of ['https://soundcloud.com.evil/a/b', 'https://x@soundcloud.com/a/b',
-    'https://soundcloud.com/a/b/s-secret', 'https://soundcloud.com/a/b?secret_token=abc',
-    'http://soundcloud.com/a/b', 'https://soundcloud.com/search/sounds']) assert.equal(permalink(url), null);
+test('SC: ссылки на трек, плейлист, профиль и короткие, без меток отслеживания', () => {
+  assert.equal(scLink('https://m.soundcloud.com/a/sets/b?utm_source=abc'), 'https://soundcloud.com/a/sets/b');
+  assert.equal(scLink('soundcloud.com/artist'), 'https://soundcloud.com/artist');
+  assert.equal(scLink('https://on.soundcloud.com/AbC12'), 'https://on.soundcloud.com/AbC12');
+  assert.equal(scLink('https://soundcloud.com/a/b?secret_token=s-XyZ'), 'https://soundcloud.com/a/b?secret_token=s-XyZ');
+  for (const url of ['https://soundcloud.com.evil/a/b', 'https://x@soundcloud.com/a/b', 'http://soundcloud.com/a/b',
+    'https://soundcloud.com/search/sounds', 'https://soundcloud.com/', 'просто текст', 'https://example.com/a/b']) assert.equal(scLink(url), null, url);
 });
 
 test('DJ: constant power, short recording cap and cut', () => {
@@ -58,5 +60,6 @@ test('single-user library can build a wave from own tracks', () => {
 test('example env contains no private keys and OS values take priority', () => {
   const config = readConfig(new URL('../.env.example', import.meta.url), { PORT: '8899' });
   assert.equal(config.PORT, '8899');
-  assert.equal(config.SOUNDCLOUD_CLIENT_SECRET, '');
+  assert.equal(config.NEYAMI_CACHE_MB, '3072');
+  assert.deepEqual(Object.keys(config).filter((key) => /SECRET|TOKEN|PASSWORD|CLIENT/.test(key)), []);
 });

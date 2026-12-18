@@ -26,6 +26,10 @@ const P = {
   ban: '<circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/>',
   headphones: '<path d="M4.5 16v-4a7.5 7.5 0 0 1 15 0v4"/><rect x="4.5" y="14" width="3.5" height="6" rx="1.2"/><rect x="16" y="14" width="3.5" height="6" rx="1.2"/>',
   user: '<circle cx="12" cy="8.5" r="3.8"/><path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6"/>',
+  external: '<path d="M13.5 4.5h6v6M19.5 4.5 11 13M17 14v5.5H4.5V7H10"/>',
+  mix: '<path d="M4 7h4c4 0 4 10 8 10h4M4 17h4c1.6 0 2.5-1.6 3.3-3.5M16.7 9.5C17.5 7.6 18.4 7 20 7"/>',
+  list: '<path d="M8.5 6.5h11M8.5 12h11M8.5 17.5h11"/><circle cx="4.8" cy="6.5" r=".9" fill="currentColor"/><circle cx="4.8" cy="12" r=".9" fill="currentColor"/><circle cx="4.8" cy="17.5" r=".9" fill="currentColor"/>',
+  music: '<path d="M9 18V5.5l10.5-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17" cy="16" r="2.5"/>',
 };
 
 export function icon(name, size = 18) {

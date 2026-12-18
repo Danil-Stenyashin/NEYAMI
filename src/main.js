@@ -5,7 +5,6 @@ import { readConfig } from './config.js';
 import { createDownloader } from './ytdlp.js';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { createSoundCloud, readSoundCloudEnv } from './soundcloud.js';
 
 const [major, minor] = process.versions.node.split('.').map(Number);
 if (major < 22 || (major === 22 && minor < 13)) {
@@ -15,11 +14,9 @@ if (major < 22 || (major === 22 && minor < 13)) {
 const { createApp } = await import('./server.js'); // после проверки: node:sqlite есть не везде
 
 const config = readConfig(new URL('../.env', import.meta.url));
-const soundCloud = createSoundCloud(readSoundCloudEnv(config));
-const localOAuth = soundCloud.origin?.startsWith('http:') ? new URL(soundCloud.origin) : null;
-const port = Number(config.PORT || localOAuth?.port) || 3000;
-const local = localOAuth && Number(localOAuth.port) === port ? localOAuth.origin : 'http://localhost:' + port;
-const lan = config.NEYAMI_LAN === '1' && !soundCloud.configured;
+const port = Number(config.PORT) || 3000;
+const local = 'http://localhost:' + port;
+const lan = config.NEYAMI_LAN === '1';
 
 function lanAddresses() {
   const out = [];
@@ -49,17 +46,17 @@ function openApp(url) {
 }
 
 
-const server = createApp({ dataDir: config.DATA_DIR, soundCloud, downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined),
-  desktopBrokerEnabled: config.NEYAMI_SOUNDCLOUD_DESKTOP_BROKER === '1' });
+const server = createApp({ dataDir: config.DATA_DIR, downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined),
+  cacheMb: Number(config.NEYAMI_CACHE_MB) || undefined,
+  // на VPS за прокси вход без пароля выключен всегда; NEYAMI_LOCAL_LOGIN=0 выключает его и дома
+  localAccess: config.NEYAMI_LOCAL_LOGIN !== '0' });
 server.on('error', (err) => {
   if (err.code !== 'EADDRINUSE') throw err;
   console.error('Порт занят. Закройте второй сервер или измените PORT в .env.');
   process.exit(1);
 });
-server.listen(port, lan ? undefined : (localOAuth?.hostname === '[::1]' ? '::1' : '127.0.0.1'), () => {
+server.listen(port, lan ? undefined : '127.0.0.1', () => {
   console.log('NEYAMI запущен', local);
-  if (soundCloud.configured) console.log('Адрес для входа в SoundCloud', soundCloud.origin);
-  else if (config.SOUNDCLOUD_CLIENT_ID || config.SOUNDCLOUD_REDIRECT_URI) console.warn('Проверьте три параметра SoundCloud в .env');
   if (lan) for (const ip of lanAddresses()) console.log('Wi-Fi http://' + ip + ':' + port);
   console.log('Не закрывайте это окно, пока слушаете музыку. Для остановки нажмите Ctrl+C');
   if (process.argv.includes('--open')) openApp(local + '/#/wave');

@@ -15,7 +15,7 @@ with sync_playwright() as pw:
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(args.base + '/#/wave')
-        expect(page.locator('.welcome')).to_be_visible()
+        expect(page.locator('#view h1')).to_be_visible()  # на своём компьютере вход без пароля
         page.evaluate('navigator.serviceWorker.ready.then(() => true)')
         if args.screenshot:
             page.screenshot(path=args.screenshot)
