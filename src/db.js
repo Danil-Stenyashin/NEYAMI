@@ -139,6 +139,22 @@ CREATE TABLE IF NOT EXISTS sc_imported (
   track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
   PRIMARY KEY (user_id, track_id)
 );
+
+-- Свои плейлисты: из любых треков каталога, порядок задаёт position
+CREATE TABLE IF NOT EXISTS playlists (
+  id          INTEGER PRIMARY KEY,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title       TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS playlists_user ON playlists(user_id, updated_at);
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  position    INTEGER NOT NULL,
+  PRIMARY KEY (playlist_id, track_id)
+);
 `;
 
 // Колонки, добавленные после первой версии: досоздаём их в уже существующих базах

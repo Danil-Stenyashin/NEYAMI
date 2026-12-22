@@ -99,7 +99,14 @@ function normalizePlaylist(p) {
   };
 }
 
-/** Порядок предпочтения: mp3 целиком → mp3 HLS → AAC HLS (склеиваем в M4A) → Opus HLS. */
+function normalizeUser(u) {
+  if (!u || u.kind !== 'user' || !Number.isSafeInteger(u.id) || typeof u.permalink !== 'string') return null;
+  return {
+    id: u.id, slug: u.permalink, name: String(u.username || u.permalink).slice(0, 120), avatar: art(u.avatar_url),
+    followers: Number(u.followers_count) || 0, tracks: Number(u.track_count) || 0, likes: Number(u.likes_count) || 0,
+  };
+}
+
 /** Формат потока по MIME: mp3, aac, opus или null (например, «audio/mpegurl» — адаптивный плейлист). */
 function streamKind(x) {
   const mime = (x.format?.mime_type || '').split(';')[0].trim().toLowerCase();
@@ -206,6 +213,12 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
     return list.map((t) => full.get(t?.id)).map(normalizeTrack).filter(Boolean);
   }
 
+  const query = (q) => {
+    const text = String(q ?? '').trim();
+    if (!text || text.length > 200) throw new ScError(400, 'Введите запрос до 200 символов');
+    return text;
+  };
+
   async function resolve(link, { signal } = {}) {
     let url = scUrl(link);
     if (!url) throw new ScError(400, 'Нужна ссылка на трек, плейлист или профиль SoundCloud');
@@ -229,9 +242,9 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
 
   async function user(slug, { signal } = {}) {
     const data = await get('/resolve', { url: SITE + '/' + profileSlug(slug) }, { signal });
-    if (data.kind !== 'user') throw new ScError(400, 'Это не профиль SoundCloud');
-    return { id: data.id, slug: data.permalink, name: data.username, avatar: art(data.avatar_url),
-      likes: Number(data.likes_count) || 0, tracks: Number(data.track_count) || 0 };
+    const found = normalizeUser(data);
+    if (!found) throw new ScError(400, 'Это не профиль SoundCloud');
+    return found;
   }
 
   return {
@@ -242,9 +255,23 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
     resolve,
     user,
     async search(q, { offset = 0, limit = 20, signal } = {}) {
-      const text = String(q ?? '').trim();
-      if (!text || text.length > 200) throw new ScError(400, 'Введите запрос до 200 символов');
-      return page(await get('/search/tracks', { q: text, limit, offset, linked_partitioning: 1 }, { signal }), normalizeTrack);
+      return page(await get('/search/tracks', { q: query(q), limit, offset, linked_partitioning: 1 }, { signal }), normalizeTrack);
+    },
+    async searchUsers(q, { offset = 0, limit = 20, signal } = {}) {
+      return page(await get('/search/users', { q: query(q), limit, offset, linked_partitioning: 1 }, { signal }), normalizeUser);
+    },
+    async searchPlaylists(q, { offset = 0, limit = 20, signal } = {}) {
+      return page(await get('/search/playlists', { q: query(q), limit, offset, linked_partitioning: 1 }, { signal }), normalizePlaylist);
+    },
+    /** Популярное с этим жанром или тегом. */
+    async tagged(tag, { offset = 0, limit = 20, signal } = {}) {
+      return page(await get('/search/tracks', { q: '*', 'filter.genre_or_tag': query(tag).replaceAll('-', ' '), sort: 'popular',
+        limit, offset, linked_partitioning: 1 }, { signal }), normalizeTrack);
+    },
+    /** Самые популярные треки артиста. */
+    async top(userId, { next, signal } = {}) {
+      const data = next ? await get(next, {}, { signal }) : await get(`/users/${userId}/toptracks`, { limit: 20, linked_partitioning: 1 }, { signal });
+      return page(data, normalizeTrack);
     },
     async likes(userId, { next, signal } = {}) {
       const data = next ? await get(next, {}, { signal }) : await get(`/users/${userId}/track_likes`, { limit: 50, linked_partitioning: 1 }, { signal });
@@ -257,10 +284,11 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
       const data = next ? await get(next, {}, { signal }) : await get(`/users/${userId}/tracks`, { limit: 50, linked_partitioning: 1 }, { signal });
       return page(data, normalizeTrack);
     },
-    async playlists(userId, { signal } = {}) {
+    /** Плейлисты профиля; liked — вместе с теми, что он лайкнул. */
+    async playlists(userId, { signal, liked: withLiked = true } = {}) {
       const own = page(await get(`/users/${userId}/playlists`, { limit: 50, linked_partitioning: 1 }, { signal }), normalizePlaylist).items;
       let liked = [];
-      try {
+      if (withLiked) try {
         liked = page(await get(`/users/${userId}/likes`, { limit: 50, linked_partitioning: 1 }, { signal }), (x) => normalizePlaylist(x.playlist)).items;
       } catch (e) { if (e.status !== 404) throw e; }
       const seen = new Set();

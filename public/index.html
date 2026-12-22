@@ -21,7 +21,6 @@
 <body>
   <div class="app">
     <aside class="side">
-      <button class="icon-btn back" id="back" title="Назад" aria-label="Назад" data-icon="back"></button>
       <a class="brand logo" href="#/wave"><img src="/icons/icon.svg" alt=""><span>neyami</span></a>
       <form id="search" class="search" role="search">
         <span data-icon="search" data-size="16"></span>
@@ -30,25 +29,28 @@
       <nav>
         <a href="#/wave" data-nav="wave"><span data-icon="wave"></span>Моя волна</a>
         <a href="#/sources" data-nav="sources"><span data-icon="headphones"></span>SoundCloud</a>
-        <a href="#/quick" data-nav="quick"><span data-icon="zap"></span>Быстрый поиск</a>
+        <a href="#/quick" data-nav="quick"><span data-icon="zap"></span>Открытия</a>
         <a href="#/likes" data-nav="likes"><span data-icon="heart"></span>Мне нравится</a>
+        <a href="#/lists" data-nav="lists"><span data-icon="list"></span>Плейлисты</a>
         <a href="#/saved" data-nav="saved"><span data-icon="download"></span>На устройстве</a>
         <a href="#/taste" data-nav="taste"><span data-icon="compass"></span>Мой вкус</a>
         <a href="#/mine" data-nav="mine"><span data-icon="music"></span>Мои треки</a>
       </nav>
       <div id="account" class="account"></div>
+      <div id="version" class="version"></div>
     </aside>
 
     <div class="main">
       <div id="offline" class="offline hidden">
         Нет связи с сервером. <a href="#/saved">Открыть сохранённую музыку</a>
       </div>
+      <div class="topbar"><button class="ghost back" id="back" title="Назад (Alt + ←)" hidden><span data-icon="back" data-size="18"></span>Назад</button></div>
       <main id="view"></main>
     </div>
   </div>
 
   <footer id="player" class="player hidden">
-    <img id="p-art" class="p-art" alt="" hidden>
+    <button id="p-art" class="p-art" title="Открыть обложку" aria-label="Открыть обложку" aria-expanded="false" aria-controls="cover" hidden><img alt=""></button>
     <div class="p-info">
       <div class="p-title" id="p-title"></div>
       <div class="p-artist" id="p-artist"></div>
@@ -56,23 +58,53 @@
     <div class="p-controls">
       <button id="p-dislike" class="icon-btn" title="Не то — волна учтёт" data-icon="dislike"></button>
       <button id="p-like" class="icon-btn" title="Нравится" data-icon="heart"></button>
-      <button id="p-toggle" class="big" title="Пауза / играть" data-icon="play"></button>
+      <button id="p-prev" class="icon-btn" title="Предыдущий трек" aria-label="Предыдущий трек" data-icon="prev"></button>
+      <button id="p-toggle" class="big" title="Пауза / играть (пробел)" data-icon="play"></button>
       <button id="p-next" class="icon-btn" title="Дальше" data-icon="next"></button>
       <button id="p-drop" class="icon-btn" title="К лучшему моменту" data-icon="target"></button>
+      <button id="p-more" class="icon-btn" title="Ещё: плейлист, таймер сна, похожие" aria-label="Ещё" aria-haspopup="menu" data-icon="dots"></button>
     </div>
     <div class="p-progress">
       <span id="p-time">0:00</span>
       <div class="seek-wrap">
         <canvas id="p-heat" title="Где слушают чаще всего; отмечен лучший момент"></canvas>
-        <input id="p-seek" type="range" min="0" max="1000" value="0" aria-label="Перемотка">
+        <input id="p-seek" type="range" title="Перемотка (← →)" min="0" max="1000" value="0" aria-label="Перемотка">
       </div>
       <span id="p-dur">0:00</span>
     </div>
     <div class="p-reasons" id="p-reasons"></div>
-    <label class="p-transition" title="Переход между треками"><span data-icon="mix" data-size="16"></span>
-      <select id="p-transition" aria-label="Переход между треками"></select></label>
+    <div class="p-transition">
+      <button id="p-sleep" class="p-sleep" hidden></button>
+      <button id="p-repeat" class="icon-btn" title="Повторять трек" aria-label="Повторять трек" aria-pressed="false" data-icon="repeat"></button>
+      <span class="p-volume"><button id="p-mute" class="icon-btn" title="Без звука" aria-label="Без звука" data-icon="volume"></button>
+        <input id="p-volume" type="range" min="0" max="100" value="100" aria-label="Громкость" title="Громкость (↑ ↓, M — без звука)"></span>
+      <button id="p-queue" class="icon-btn" title="Что дальше" aria-label="Что дальше" aria-expanded="false" aria-controls="queue-panel" data-icon="queue"></button>
+      <button id="p-eq" class="icon-btn" title="Эквалайзер" aria-label="Эквалайзер" aria-expanded="false" aria-controls="eq-panel" data-icon="sliders"></button>
+      <span data-icon="mix" data-size="16" title="Переход между треками"></span>
+      <select id="p-transition" aria-label="Переход между треками" title="Переход между треками"></select>
+    </div>
     <span id="p-mix" class="p-mix hidden" role="status">Сведение</span>
   </footer>
+
+  <section id="cover" class="cover-view" role="dialog" aria-label="Обложка" hidden>
+    <img class="cover-back" alt="" aria-hidden="true">
+    <button class="icon-btn cover-close" title="Закрыть (Esc)" aria-label="Закрыть" data-icon="x"></button>
+    <figure>
+      <img class="cover-art" alt="">
+      <figcaption><b id="cover-title"></b><a id="cover-artist"></a></figcaption>
+    </figure>
+  </section>
+
+  <section id="eq-panel" class="eq-panel card" role="dialog" aria-label="Эквалайзер" hidden>
+    <div class="eq-head"><b>Эквалайзер</b><button class="ghost" id="eq-reset">Сбросить</button></div>
+    <div class="chips" id="eq-presets"></div>
+    <div id="eq-bands" class="eq-bands"></div>
+  </section>
+
+  <section id="queue-panel" class="eq-panel queue-panel card" role="dialog" aria-label="Что дальше" hidden>
+    <div class="eq-head"><b>Дальше</b><a class="muted small" href="#/history">История</a></div>
+    <div id="queue-list"></div>
+  </section>
 
   <audio id="audio" preload="auto"></audio>
   <audio id="audio-next" preload="none"></audio>

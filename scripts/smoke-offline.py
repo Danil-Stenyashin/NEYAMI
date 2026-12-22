@@ -28,7 +28,8 @@ with sync_playwright() as pw:
             if args.screenshot and route == 'wave':
                 page.screenshot(path=args.screenshot + '.mobile.png')
         save = page.locator('[data-act=save]').first
-        save.click()
+        page.locator('[data-act=more]').first.click()  # на телефоне сохранение лежит в меню «…»
+        page.get_by_role('menuitem', name='Сохранить на устройстве').click()
         expect(save).to_have_attribute('title', 'Убрать с устройства')
         page.goto(args.base + '/#/saved')
         expect(page.locator('.track')).to_have_count(1)

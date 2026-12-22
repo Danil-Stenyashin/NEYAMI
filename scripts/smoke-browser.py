@@ -29,7 +29,7 @@ with sync_playwright() as pw:
         page.locator('[name=username]').fill('smoke_' + __import__('uuid').uuid4().hex[:12])
         page.locator('[name=password]').fill('synthetic_password')
         page.locator('[data-mode=register]').click()
-        expect(page.locator('#mix-start')).to_be_visible()
+        expect(page.locator('#wave-start')).to_be_visible()
         page.goto(args.base + '/#/new')
         rows = page.locator('.track')
         first, second = rows.nth(0), rows.nth(1)

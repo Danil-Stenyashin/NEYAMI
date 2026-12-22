@@ -29,7 +29,7 @@ export const EVENT_WEIGHTS = {
   complete: 1.0,
   skip_early: -1.5,
   skip_late: -0.25,
-  // «Быстрый поиск»: 15 секунд с дропа. Сигналы слабее, чем от полного прослушивания.
+  // «Открытия»: 15 секунд с дропа. Сигналы слабее, чем от полного прослушивания.
   preview_complete: 0.5,
   preview_skip: -0.5,
 };
@@ -525,8 +525,7 @@ export function bridge(params) {
     if (!best) break;
     used.add(best.track.id);
     prevArtist = best.track.user_id;
-    const pct = Math.round(alpha * 100);
-    const step = `Мост #${from} → #${to}: шаг ${i + 1} из ${steps} (${pct}% пути${target?.bpm ? `, цель ~${target.bpm} BPM` : ''})`;
+    const step = `Переход #${from} → #${to}: ${Math.round(alpha * 100)}% пути`;
     items.push({
       track: best.track,
       score: Math.round(bestFit * 1000) / 1000,

@@ -49,7 +49,10 @@ export function createScLibrary({ db, api, uploadsDir, cacheLimit = 3 * 1024 ** 
   const pending = new Map();
   let cacheBytes = 0;
   for (const name of fs.readdirSync(cacheDir)) {
-    try { cacheBytes += fs.statSync(path.join(cacheDir, name)).size; } catch { /* removed */ }
+    try {
+      if (name.endsWith('.part')) fs.rmSync(path.join(cacheDir, name)); // недокачанное, если приложение закрыли посередине
+      else cacheBytes += fs.statSync(path.join(cacheDir, name)).size;
+    } catch { /* removed */ }
   }
   function evict(keep) {
     if (cacheBytes <= cacheLimit) return;

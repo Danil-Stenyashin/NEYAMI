@@ -1,9 +1,9 @@
 import { AUDIO } from './offline.js';
 import { partial } from './ranges.js';
 
-const CACHE = 'neyami-shell-v8';
+const CACHE = 'neyami-shell-v14';
 const SHELL = [
-  '/', '/app.js', '/style.css', '/audio-features.js', '/crossfade.js', '/icons.js', '/manifest.webmanifest',
+  '/', '/app.js', '/style.css', '/audio-features.js', '/crossfade.js', '/eq.js', '/icons.js', '/ui.js', '/session.js', '/manifest.webmanifest',
   '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',
   '/offline.js', '/ranges.js', '/cloud.js', '/soundcloud-privacy.html',
 ];

@@ -66,6 +66,19 @@ export function fakeSoundCloud({ tracks = [], related = {}, likes = {}, playlist
     const offset = Number(u.searchParams.get('offset')) || 0;
     const p = u.pathname;
     let m;
+    if (p === '/search/tracks' && u.searchParams.get('filter.genre_or_tag')) {
+      const tag = u.searchParams.get('filter.genre_or_tag').toLowerCase();
+      const hit = tracks.filter((t) => `${t.genre} ${t.tag_list}`.toLowerCase().includes(tag)).sort((a, b) => b.playback_count - a.playback_count);
+      return json(page(hit, limit, offset, p));
+    }
+    if (p === '/search/users') {
+      const q = u.searchParams.get('q').toLowerCase();
+      return json(page([...users.values()].filter((x) => x.username.toLowerCase().includes(q)).map((x) => ({ kind: 'user', followers_count: 1200, track_count: 2, ...x })), limit, offset, p));
+    }
+    if (p === '/search/playlists') {
+      const q = u.searchParams.get('q').toLowerCase();
+      return json(page(playlists.filter((x) => x.title.toLowerCase().includes(q)).map(playlistJson), limit, offset, p));
+    }
     if (p === '/search/tracks') {
       const q = u.searchParams.get('q').toLowerCase();
       return json(page(tracks.filter((t) => (t.title + ' ' + t.genre + ' ' + t.user.username).toLowerCase().includes(q)), limit, offset, p));
@@ -84,6 +97,9 @@ export function fakeSoundCloud({ tracks = [], related = {}, likes = {}, playlist
       return json(page((likes[m[1]] ?? []).map((id, i) => ({ kind: 'like', created_at: new Date(Date.UTC(2025, 0, 30 - i)).toISOString(), track: byId.get(id) })), limit, offset, p));
     }
     if ((m = /^\/users\/(\d+)\/tracks$/.exec(p))) return json(page(tracks.filter((t) => t.user.id === Number(m[1])), limit, offset, p));
+    if ((m = /^\/users\/(\d+)\/toptracks$/.exec(p))) {
+      return json(page(tracks.filter((t) => t.user.id === Number(m[1])).sort((a, b) => b.playback_count - a.playback_count), limit, offset, p));
+    }
     if ((m = /^\/users\/(\d+)\/playlists$/.exec(p))) return json(page(playlists.filter((x) => x.user === Number(m[1])).map(playlistJson), limit, offset, p));
     if ((m = /^\/users\/(\d+)\/likes$/.exec(p))) return json(page([], limit, offset, p));
     if ((m = /^\/playlists\/(\d+)$/.exec(p))) {

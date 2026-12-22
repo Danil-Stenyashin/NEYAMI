@@ -131,7 +131,11 @@ function createWindow() {
     },
   });
   win.removeMenu();
-  if (previewDir) win.on('page-title-updated', (event) => event.preventDefault());
+  // заголовок страницы — это играющий трек: он виден на панели задач и в подсказке значка у часов
+  win.on('page-title-updated', (event, title) => {
+    tray?.setToolTip(title.slice(0, 120) || 'NEYAMI');
+    if (previewDir) event.preventDefault();
+  });
 
   const base = `http://localhost:${port}`;
   win.loadURL(`${base}/#/wave`);

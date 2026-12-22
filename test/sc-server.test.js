@@ -137,6 +137,8 @@ test('профиль SoundCloud по ссылке: лайки переносят
   assert.equal(linked.data.added, 2);
   const likes = await me('/api/likes');
   assert.deepEqual(likes.data.tracks.map((t) => t.title).sort(), ['Deep Night', 'Sunset House']);
+  // счётчик лайков решает, показывать ли «Микс из лайков» на главной
+  assert.equal((await me('/api/wave/settings')).data.likes, 2);
 
   // снятый в NEYAMI лайк не возвращается при следующей синхронизации
   const deep = likes.data.tracks.find((t) => t.title === 'Deep Night');

@@ -15,6 +15,7 @@ import { BINS, bestMoment, segmentsToBins, seekBin } from './moments.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
+const { version: VERSION } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const MAX_UPLOAD = 100 * 1024 * 1024; // 100 МБ — без жёстких лимитов на длину миксов
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 
@@ -153,6 +154,9 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
 
   // ---------- routes ----------
   const routes = [];
+  const decodeParam = (value) => {
+    try { return decodeURIComponent(value); } catch { throw new HttpError(400, 'Некорректный адрес'); }
+  };
   const route = (method, pattern, handler) => {
     const keys = [];
     const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => (keys.push(k), '([^/]+)')) + '$');
@@ -202,7 +206,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
   // ---------- Локальный профиль: на своём компьютере NEYAMI открывается без регистрации ----------
   const isLocal = (req) => localAccess && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) &&
     /^(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(req.headers.host ?? '') && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
-  route('GET', '/api/me', async (req, res) => send(res, 200, { user: currentUser(req), local: isLocal(req) }));
+  route('GET', '/api/me', async (req, res) => send(res, 200, { user: currentUser(req), local: isLocal(req), version: VERSION }));
   route('POST', '/api/local-session', async (req, res) => {
     if (!isLocal(req) || req.headers.origin !== 'http://' + req.headers.host) throw new HttpError(403, 'Вход без пароля доступен только на этом компьютере');
     let row = q("SELECT id, username FROM users WHERE pass_hash = '!local' ORDER BY id LIMIT 1").get();
@@ -230,18 +234,46 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
   }).filter(Boolean);
   const unique = (ids) => [...new Set(ids)];
 
+  const pageOffset = (url) => Math.min(500, Math.max(0, Math.trunc(Number(url.searchParams.get('offset'))) || 0));
   route('GET', '/api/sc/search', async (req, res, _p, url) => {
     const me = requireUser(req);
-    const offset = Math.min(500, Math.max(0, Math.trunc(Number(url.searchParams.get('offset'))) || 0));
-    const page = await sc.api.search(url.searchParams.get('q'), { offset, signal: abortOnClose(res) });
-    send(res, 200, { tracks: scTracks(me, unique(sc.upsert(page.items))), next: page.next ? offset + 20 : null });
+    const offset = pageOffset(url);
+    const text = url.searchParams.get('q');
+    const options = { offset, signal: abortOnClose(res) };
+    const kind = url.searchParams.get('kind') ?? 'tracks';
+    const next = (page) => (page.next ? offset + 20 : null);
+    if (kind === 'users') {
+      const page = await sc.api.searchUsers(text, options);
+      return send(res, 200, { users: page.items, next: next(page) });
+    }
+    if (kind === 'playlists') {
+      const page = await sc.api.searchPlaylists(text, options);
+      return send(res, 200, { playlists: page.items.filter((p) => p.count > 0), next: next(page) });
+    }
+    if (kind !== 'tracks') throw new HttpError(400, 'Что искать: tracks, users или playlists');
+    const page = await sc.api.search(text, options);
+    send(res, 200, { tracks: scTracks(me, unique(sc.upsert(page.items))), next: next(page) });
+  });
+  // Страница артиста SoundCloud: популярное, новое и плейлисты
+  route('GET', '/api/sc/artist/:slug', async (req, res, p) => {
+    requireUser(req);
+    send(res, 200, { artist: await sc.api.user(profileSlug(decodeParam(p.slug)), { signal: abortOnClose(res) }) });
+  });
+  route('GET', '/api/sc/artist/:id/:section', async (req, res, p, url) => {
+    const me = requireUser(req);
+    if (!/^\d{1,20}$/.test(p.id)) throw new HttpError(400, 'Неверный артист');
+    const signal = abortOnClose(res);
+    if (p.section === 'playlists') return send(res, 200, { playlists: await sc.api.playlists(p.id, { signal, liked: false }) });
+    if (!['top', 'tracks'].includes(p.section)) throw new HttpError(404, 'Не найдено');
+    const page = await sc.api[p.section](p.id, { next: url.searchParams.get('next') || undefined, signal });
+    send(res, 200, { tracks: scTracks(me, unique(sc.upsert(page.items))), next: page.next });
   });
   route('POST', '/api/sc/open', async (req, res) => {
     const me = requireUser(req);
     const { url: link } = await readJson(req, 4096);
     const found = await sc.api.resolve(link, { signal: abortOnClose(res) });
     // открытую ссылку человек выбрал сам — такие треки годятся и для волны
-    send(res, 200, { kind: found.kind, title: found.title, tracks: scTracks(me, unique(sc.upsert(found.tracks, { wave: true }))) });
+    send(res, 200, { kind: found.kind, title: found.title, slug: found.user?.slug, tracks: scTracks(me, unique(sc.upsert(found.tracks, { wave: true }))) });
   });
   route('GET', '/api/sc/profile', async (req, res) => {
     const me = requireUser(req);
@@ -312,6 +344,17 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
        ON CONFLICT (user_id) DO UPDATE SET start_tags = excluded.start_tags`).run(me.id, picked.join(','));
     send(res, 200, { added: (await searchTags(picked, abortOnClose(res))).length });
   });
+  // Популярное на SoundCloud с этим тегом; сначала треки, где тег указан явно
+  route('GET', '/api/sc/tag/:tag', async (req, res, p, url) => {
+    const me = requireUser(req);
+    const tag = parseTags(decodeParam(p.tag))[0];
+    if (!tag) throw new HttpError(400, 'Укажите тег');
+    const options = { offset: pageOffset(url), signal: abortOnClose(res) };
+    let page = await sc.api.tagged(tag, options);
+    if (!page.items.length && !options.offset) page = await sc.api.search(tag.replaceAll('-', ' '), options);
+    const items = [...page.items.filter((t) => fitsTag(t, tag)), ...page.items.filter((t) => !fitsTag(t, tag))];
+    send(res, 200, { tracks: scTracks(me, unique(sc.upsert(items))), next: page.next ? options.offset + 20 : null });
+  });
   route('GET', '/api/cache', async (req, res) => {
     requireUser(req);
     send(res, 200, sc.cacheInfo());
@@ -320,6 +363,10 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
   // Лента / поиск. Сортировка только по времени или по явным метрикам — никакой скрытой «выдачи».
   route('GET', '/api/tracks', async (req, res, _p, url) => {
     const me = currentUser(req);
+    if (url.searchParams.has('ids')) { // конкретные треки в заданном порядке — чтобы продолжить с того же места
+      const ids = unique(url.searchParams.get('ids').split(',').map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)).slice(0, 200);
+      return send(res, 200, { tracks: scTracks(me ?? { id: 0 }, ids) });
+    }
     const where = [];
     const args = [me?.id ?? 0];
     const text = url.searchParams.get('q')?.trim();
@@ -343,6 +390,16 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     const rows = q(`${TRACK_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
                     ORDER BY ${order} LIMIT ${limit}`).all(...args);
     send(res, 200, { tracks: rows.map(toTrack) });
+  });
+
+  route('GET', '/api/tracks/:id/similar', async (req, res, p) => {
+    const me = requireUser(req);
+    const track = getTrack(Number(p.id), me.id);
+    if (!track.sc_id) throw new HttpError(400, 'Похожие треки есть только для музыки из SoundCloud');
+    const known = q('SELECT COUNT(*) AS n FROM sc_related WHERE track_id = ?').get(track.id).n;
+    await sc.expand(track.id, { force: !known }).catch((e) => { if (!known) throw e; });
+    const ids = q('SELECT related_id FROM sc_related WHERE track_id = ? ORDER BY rank, related_id LIMIT 100').all(track.id).map((r) => r.related_id);
+    send(res, 200, { track: toTrack(track), tracks: scTracks(me, ids) });
   });
 
   route('GET', '/api/tracks/:id', async (req, res, p) => {
@@ -505,9 +562,114 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     send(res, 200, { tracks: rows.map(toTrack) });
   });
 
+  // Что играло: каждый трек один раз, сначала недавние
+  route('GET', '/api/history', async (req, res) => {
+    const me = requireUser(req);
+    const rows = q(`SELECT track_id AS id, MAX(created_at) AS at FROM events
+      WHERE user_id = ? AND type IN ('play', 'complete') GROUP BY track_id ORDER BY at DESC LIMIT 200`).all(me.id);
+    send(res, 200, { tracks: scTracks(me, rows.map((r) => r.id)) });
+  });
+
+  // ---------- Свои плейлисты ----------
+  const MAX_PLAYLIST = 1000;
+  const playlistTitle = (value) => {
+    const title = String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (!title) throw new HttpError(400, 'Назовите плейлист');
+    return title;
+  };
+  const ownPlaylist = (me, id) => {
+    const row = q('SELECT id, title, created_at, updated_at FROM playlists WHERE id = ? AND user_id = ?').get(Number(id), me.id);
+    if (!row) throw new HttpError(404, 'Плейлист не найден');
+    return row;
+  };
+  const playlistIds = (id) => q(`SELECT track_id FROM playlist_tracks WHERE playlist_id = ? AND track_id IN (SELECT id FROM catalog)
+    ORDER BY position, track_id`).all(id).map((r) => r.track_id);
+  const touch = (id) => q('UPDATE playlists SET updated_at = ? WHERE id = ?').run(Date.now(), id);
+  /** Дописывает треки в конец; те, что уже есть, пропускает. → сколько добавлено */
+  const addToPlaylist = (id, trackIds) => {
+    const ids = unique((Array.isArray(trackIds) ? trackIds : [trackIds]).map(Number)).filter((x) => q('SELECT 1 FROM catalog WHERE id = ?').get(x));
+    if (!ids.length) throw new HttpError(404, 'Трек не найден');
+    const { n, last } = q('SELECT COUNT(*) AS n, COALESCE(MAX(position), 0) AS last FROM playlist_tracks WHERE playlist_id = ?').get(id);
+    if (n + ids.length > MAX_PLAYLIST) throw new HttpError(400, `В плейлисте может быть до ${MAX_PLAYLIST} треков`);
+    const add = q('INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)');
+    let added = 0;
+    ids.forEach((trackId, i) => { added += Number(add.run(id, trackId, last + 1 + i).changes); });
+    if (added) touch(id);
+    return added;
+  };
+  const transaction = (work) => {
+    db.exec('BEGIN');
+    try { const result = work(); db.exec('COMMIT'); return result; }
+    catch (e) { db.exec('ROLLBACK'); throw e; }
+  };
+
+  route('GET', '/api/playlists', async (req, res, _p, url) => {
+    const me = requireUser(req);
+    const track = Number(url.searchParams.get('track')) || 0; // в каких плейлистах этот трек уже есть
+    const rows = q(`SELECT p.id, p.title, p.updated_at,
+        (SELECT COUNT(*) FROM playlist_tracks x WHERE x.playlist_id = p.id AND x.track_id IN (SELECT id FROM catalog)) AS count,
+        (SELECT t.artwork FROM playlist_tracks x JOIN tracks t ON t.id = x.track_id
+          WHERE x.playlist_id = p.id AND t.artwork IS NOT NULL ORDER BY x.position LIMIT 1) AS artwork,
+        EXISTS (SELECT 1 FROM playlist_tracks x WHERE x.playlist_id = p.id AND x.track_id = ?) AS has
+      FROM playlists p WHERE p.user_id = ? ORDER BY p.updated_at DESC, p.id DESC`).all(track, me.id);
+    send(res, 200, { playlists: rows.map((r) => ({ ...r, has: Boolean(r.has) })) });
+  });
+  route('POST', '/api/playlists', async (req, res) => {
+    const me = requireUser(req);
+    const { title, track_ids: ids = [] } = await readJson(req);
+    const name = playlistTitle(title);
+    const id = transaction(() => {
+      const now = Date.now();
+      const created = Number(q('INSERT INTO playlists (user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)').run(me.id, name, now, now).lastInsertRowid);
+      if (Array.isArray(ids) && ids.length) addToPlaylist(created, ids);
+      return created;
+    });
+    send(res, 201, { playlist: { ...ownPlaylist(me, id), count: playlistIds(id).length } });
+  });
+  route('GET', '/api/playlists/:id', async (req, res, p) => {
+    const me = requireUser(req);
+    const playlist = ownPlaylist(me, p.id);
+    send(res, 200, { playlist, tracks: scTracks(me, playlistIds(playlist.id)) });
+  });
+  route('PATCH', '/api/playlists/:id', async (req, res, p) => {
+    const me = requireUser(req);
+    const { id } = ownPlaylist(me, p.id);
+    q('UPDATE playlists SET title = ?, updated_at = ? WHERE id = ?').run(playlistTitle((await readJson(req)).title), Date.now(), id);
+    send(res, 200, { playlist: ownPlaylist(me, id) });
+  });
+  route('DELETE', '/api/playlists/:id', async (req, res, p) => {
+    const me = requireUser(req);
+    q('DELETE FROM playlists WHERE id = ?').run(ownPlaylist(me, p.id).id);
+    send(res, 200, { ok: true });
+  });
+  route('POST', '/api/playlists/:id/tracks', async (req, res, p) => {
+    const me = requireUser(req);
+    const { id } = ownPlaylist(me, p.id);
+    const { track_ids: ids } = await readJson(req);
+    send(res, 200, { added: transaction(() => addToPlaylist(id, ids)) });
+  });
+  route('DELETE', '/api/playlists/:id/tracks/:track', async (req, res, p) => {
+    const me = requireUser(req);
+    const { id } = ownPlaylist(me, p.id);
+    if (q('DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?').run(id, Number(p.track)).changes) touch(id);
+    send(res, 200, { ok: true });
+  });
+  // Новый порядок: список id целиком. Треки, которых в нём нет, остаются в конце.
+  route('PUT', '/api/playlists/:id/order', async (req, res, p) => {
+    const me = requireUser(req);
+    const { id } = ownPlaylist(me, p.id);
+    const { track_ids: wanted } = await readJson(req);
+    if (!Array.isArray(wanted)) throw new HttpError(400, 'Нужен порядок треков');
+    const now = playlistIds(id);
+    const order = unique([...wanted.map(Number).filter((x) => now.includes(x)), ...now]);
+    const move = q('UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?');
+    transaction(() => { order.forEach((trackId, i) => move.run(i + 1, id, trackId)); touch(id); });
+    send(res, 200, { ok: true });
+  });
+
   route('GET', '/api/users/:name', async (req, res, p) => {
     const me = currentUser(req);
-    const u = q('SELECT id, username, bio, created_at FROM users WHERE username = ?').get(decodeURIComponent(p.name));
+    const u = q('SELECT id, username, bio, created_at FROM users WHERE username = ?').get(decodeParam(p.name));
     if (!u) throw new HttpError(404, 'Пользователь не найден');
     const followers = q('SELECT COUNT(*) AS n FROM follows WHERE artist_id = ?').get(u.id).n;
     const following = me ? Boolean(q('SELECT 1 FROM follows WHERE follower_id = ? AND artist_id = ?').get(me.id, u.id)) : false;
@@ -517,7 +679,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
 
   route('POST', '/api/users/:name/follow', async (req, res, p) => {
     const me = requireUser(req);
-    const u = q('SELECT id FROM users WHERE username = ?').get(decodeURIComponent(p.name));
+    const u = q('SELECT id FROM users WHERE username = ?').get(decodeParam(p.name));
     if (!u) throw new HttpError(404, 'Пользователь не найден');
     if (u.id === me.id) throw new HttpError(400, 'Нельзя подписаться на себя');
     const { follow } = await readJson(req);
@@ -531,13 +693,21 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     q('SELECT discovery, underground, hide_explicit, private_mode, context, start_tags FROM wave_settings WHERE user_id = ?').get(userId)
     ?? { discovery: 0.5, underground: 0.5, hide_explicit: 0, private_mode: 0, context: 1, start_tags: '' };
 
-  route('GET', '/api/wave/settings', async (req, res) => send(res, 200, { settings: getSettings(requireUser(req).id) }));
+  route('GET', '/api/wave/settings', async (req, res) => {
+    const me = requireUser(req);
+    const { n } = q('SELECT COUNT(*) AS n FROM reactions WHERE user_id = ? AND value > 0').get(me.id);
+    // Есть ли волне из чего выбирать. Так страница открывается сразу, не дожидаясь ответа SoundCloud.
+    const material = Boolean(q(`SELECT 1 FROM catalog t WHERE t.preview = 0 AND t.drm = 0
+      AND (t.wave_ok = 1 OR t.id IN (SELECT track_id FROM events WHERE user_id = ?) OR t.id IN (SELECT track_id FROM reactions WHERE user_id = ? AND value > 0))
+      AND t.id NOT IN (SELECT track_id FROM reactions WHERE user_id = ? AND value < 0) LIMIT 1`).get(me.id, me.id, me.id));
+    send(res, 200, { settings: getSettings(me.id), likes: n, material: material || Boolean(sc.getLink(me.id)) });
+  });
 
   route('PUT', '/api/wave/settings', async (req, res) => {
     const me = requireUser(req);
     const body = await readJson(req);
     const cur = getSettings(me.id);
-    const unit = (x, d) => (Number.isFinite(Number(x)) ? Math.min(1, Math.max(0, Number(x))) : d);
+    const unit = (x, d) => (x != null && Number.isFinite(Number(x)) ? Math.min(1, Math.max(0, Number(x))) : d);
     const next = {
       discovery: unit(body.discovery, cur.discovery),
       underground: unit(body.underground, cur.underground),
