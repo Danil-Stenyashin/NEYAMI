@@ -156,7 +156,8 @@ export function createScLibrary({ db, api, uploadsDir, cacheLimit = 3 * 1024 ** 
     const linked = getLink(userId);
     if (!linked) return Promise.resolve({ added: 0 });
     if (!force && Date.now() - linked.synced_at < 30 * 60_000) return Promise.resolve({ added: 0, fresh: true });
-    if (syncing.has(userId)) return syncing.get(userId);
+    const key = `${userId}:${linked.sc_user_id}`; // сменили профиль — старая загрузка новой не мешает
+    if (syncing.has(key)) return syncing.get(key);
     const task = (async () => {
       const liked = [];
       let next = null;
@@ -166,6 +167,7 @@ export function createScLibrary({ db, api, uploadsDir, cacheLimit = 3 * 1024 ** 
         next = page.next;
         if (!next) break;
       }
+      if (getLink(userId)?.sc_user_id !== linked.sc_user_id) return { added: 0 }; // пока грузились лайки, профиль сменили или отключили
       const usable = liked.filter((t) => t && !t.blocked); // upsert пропускает недоступные — индексы должны совпасть
       const ids = upsert(usable, { wave: true });
       const add = q(`INSERT INTO reactions (user_id, track_id, value, created_at) VALUES (?, ?, 1, ?)
@@ -180,12 +182,12 @@ export function createScLibrary({ db, api, uploadsDir, cacheLimit = 3 * 1024 ** 
           added += Number(add.run(userId, id, usable[i].liked_at ?? Date.now() - i * 1000).changes);
           mark.run(userId, id);
         });
-        q('UPDATE sc_links SET synced_at = ? WHERE user_id = ?').run(Date.now(), userId);
+        q('UPDATE sc_links SET synced_at = ? WHERE user_id = ? AND sc_user_id = ?').run(Date.now(), userId, linked.sc_user_id);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
       return { added, total: ids.length };
-    })().finally(() => syncing.delete(userId));
-    syncing.set(userId, task);
+    })().finally(() => syncing.delete(key));
+    syncing.set(key, task);
     return task;
   }
   return { api, ownerId, upsert, ensureAudio, expand, relatedFor, getLink, link, unlink, syncLikes,

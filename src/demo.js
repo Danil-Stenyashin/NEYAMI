@@ -13,7 +13,7 @@ import { extractFeatures } from '../public/audio-features.js';
  * Заполняет пустую базу демо-данными. Если треки уже есть — ничего не делает.
  * @returns {{skipped: true} | {artists: number, tracks: number, listeners: number}}
  */
-export function seedDemo({ dataDir }) {
+export async function seedDemo({ dataDir }) {
   const uploads = path.join(dataDir, 'uploads');
   fs.mkdirSync(uploads, { recursive: true });
   const db = openDb(path.join(dataDir, 'neyami.db'));
@@ -82,7 +82,7 @@ export function seedDemo({ dataDir }) {
       titles: [['Без названия 1', []], ['Без названия 2', []]] },
   ];
 
-  const pass = hashPassword('demo1234');
+  const pass = await hashPassword('demo1234');
   const now = Date.now();
   const insUser = db.prepare('INSERT INTO users (username, pass_hash, bio, created_at) VALUES (?, ?, ?, ?)');
   const insTrack = db.prepare(`INSERT INTO tracks (user_id, title, description, tags, explicit, file, mime, size, duration, energy_peak, features, created_at)

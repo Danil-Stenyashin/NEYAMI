@@ -1,7 +1,7 @@
 import { AUDIO } from './offline.js';
 import { partial } from './ranges.js';
 
-const CACHE = 'neyami-shell-v14';
+const CACHE = 'neyami-shell-v15';
 const SHELL = [
   '/', '/app.js', '/style.css', '/audio-features.js', '/crossfade.js', '/eq.js', '/icons.js', '/ui.js', '/session.js', '/manifest.webmanifest',
   '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',

@@ -125,8 +125,11 @@ export function openMenu(anchor, items, { title = '', reopen = false } = {}) {
 
 /** Панель над плеером: эквалайзер, очередь. Закрывается щелчком мимо и клавишей Esc. */
 export function popover(button, panel, { onOpen } = {}) {
-  const close = () => { panel.hidden = true; button.setAttribute('aria-expanded', 'false'); };
-  button.addEventListener('click', () => {
+  const close = () => {
+    if (panel.contains(document.activeElement)) button.focus();
+    panel.hidden = true; button.setAttribute('aria-expanded', 'false');
+  };
+  button.addEventListener('click', (e) => {
     if (!panel.hidden) return close();
     const top = document.querySelector('#player').getBoundingClientRect().top;
     panel.style.bottom = `${innerHeight - top + 8}px`;
@@ -134,6 +137,7 @@ export function popover(button, panel, { onOpen } = {}) {
     panel.hidden = false;
     button.setAttribute('aria-expanded', 'true');
     onOpen?.();
+    if (!e.detail) panel.querySelector('button, input, a')?.focus(); // открыли с клавиатуры
   });
   document.addEventListener('click', (e) => {
     const path = e.composedPath(); // строка могла исчезнуть из панели этим же щелчком

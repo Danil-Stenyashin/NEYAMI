@@ -4,6 +4,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { openDb, parseTags, encodeTags, decodeTags } from './db.js';
 import { hashPassword, verifyPassword, newToken, parseCookies } from './auth.js';
@@ -32,14 +33,19 @@ const STATIC_TYPES = {
 };
 const TASTE_ACTIONS = new Set(['forget', 'boost', 'block']);
 const EVENT_TYPES = new Set(['play', 'complete', 'skip', 'preview_complete', 'preview_skip']);
+// Без входа доступны только вход и сведения о сервере: загрузки и каталог видят свои
+const PUBLIC_API = new Set(['/api/me', '/api/login', '/api/register', '/api/local-session', '/api/logout']);
 const REPORT_REASONS = new Set(['copyright', 'illegal', 'spam', 'impersonation']);
+
+// Перемотка обрывает ответ на середине. pipe() оставил бы файл открытым навсегда, pipeline закрывает обе стороны.
+const sendFile = (res, file, options) => pipeline(fs.createReadStream(file, options), res, () => {});
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
 export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = createDownloader(), scApi = null,
-  cacheMb = 3072, localAccess = true } = {}) {
+  cacheMb = 3072, localAccess = true, registration = true } = {}) {
   const uploadsDir = path.join(dataDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   const db = openDb(path.join(dataDir, 'neyami.db'));
@@ -82,13 +88,15 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > limit) { reject(new HttpError(413, 'Слишком большой запрос')); req.destroy(); }
+      if (size > limit) { chunks.length = 0; reject(new HttpError(413, 'Слишком большой запрос')); }
       else chunks.push(c);
     });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch { reject(new HttpError(400, 'Некорректный JSON')); }
+      let body = null;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* ниже */ }
+      if (body && typeof body === 'object' && !Array.isArray(body)) resolve(body);
+      else reject(new HttpError(400, 'Некорректный JSON'));
     });
     req.on('error', reject);
   });
@@ -109,6 +117,28 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
 
   // За HTTPS-прокси или туннелем (например, для iPhone вне дома) cookie помечается Secure
   const isHttps = (req) => req.socket.encrypted || (['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && req.headers['x-forwarded-proto'] === 'https');
+
+  // ---------- защита от подбора пароля: не больше 10 ошибок на имя и 50 на адрес за 15 минут ----------
+  const attempts = new Map(); // ключ → { n, until }
+  const clientIp = (req) => {
+    const ip = req.socket.remoteAddress;
+    const forwarded = String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim();
+    return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(ip) && forwarded ? forwarded : ip; // прокси на этом же сервере
+  };
+  const countAttempt = (req, name) => {
+    const now = Date.now();
+    if (attempts.size > 5000) for (const [key, a] of attempts) if (a.until < now) attempts.delete(key);
+    const ip = clientIp(req);
+    const checks = [[`${ip}|${name.normalize('NFC').toLowerCase()}`, 10], [ip, 50]].map(([key, max]) => {
+      let a = attempts.get(key);
+      if (!a || a.until < now) attempts.set(key, a = { n: 0, until: now + 15 * 60_000 });
+      return { a, max };
+    });
+    if (checks.some(({ a, max }) => a.n >= max)) throw new HttpError(429, 'Слишком много попыток входа. Подождите 15 минут.');
+    // считаем до проверки пароля, иначе параллельные запросы прошли бы мимо ограничения
+    for (const { a } of checks) a.n++;
+    return () => { for (const { a } of checks) a.n--; };
+  };
 
   const startSession = (req, res, userId, user) => {
     const previous = parseCookies(req.headers.cookie).sid;
@@ -164,22 +194,28 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
   };
 
   route('POST', '/api/register', async (req, res) => {
+    if (!registration) throw new HttpError(403, 'Регистрация на этом сервере закрыта');
     const { username, password } = await readJson(req);
     const name = String(username ?? '').trim();
     if (typeof username !== 'string' || typeof password !== 'string') throw new HttpError(400, 'Введите имя и пароль');
     if (!/^[\p{L}\p{N}_.-]{3,32}$/u.test(name)) throw new HttpError(400, 'Имя: 3–32 символа, буквы, цифры, _ . -');
     if (String(password ?? '').length < 8) throw new HttpError(400, 'Пароль — минимум 8 символов');
     if (q('SELECT 1 FROM users WHERE fold(username) = fold(?)').get(name)) throw new HttpError(409, 'Имя уже занято');
+    const hash = await hashPassword(password);
+    // пока считался пароль, имя могли занять
+    if (q('SELECT 1 FROM users WHERE fold(username) = fold(?)').get(name)) throw new HttpError(409, 'Имя уже занято');
     const { lastInsertRowid } = q('INSERT INTO users (username, pass_hash, created_at) VALUES (?, ?, ?)')
-      .run(name, hashPassword(String(password)), Date.now());
+      .run(name, hash, Date.now());
     startSession(req, res, Number(lastInsertRowid), { id: Number(lastInsertRowid), username: name });
   });
 
   route('POST', '/api/login', async (req, res) => {
     const { username, password } = await readJson(req);
-    const name = String(username ?? '').trim();
+    const name = String(username ?? '').trim().slice(0, 100);
+    const forgive = countAttempt(req, name);
     const row = q('SELECT id, username, pass_hash FROM active_users WHERE fold(username) = fold(?) ORDER BY username = ? COLLATE BINARY DESC LIMIT 1').get(name, name);
-    if (typeof username !== 'string' || typeof password !== 'string' || !row || !verifyPassword(password, row.pass_hash)) throw new HttpError(401, 'Неверное имя или пароль');
+    if (typeof username !== 'string' || typeof password !== 'string' || !row || !await verifyPassword(password, row.pass_hash)) throw new HttpError(401, 'Неверное имя или пароль');
+    forgive();
     startSession(req, res, row.id, { id: row.id, username: row.username });
   });
 
@@ -200,7 +236,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     const file = path.join(uploadsDir, item.file);
     if (!fs.existsSync(file)) throw new HttpError(404, 'Файл не найден');
     res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': fs.statSync(file).size, 'X-Content-Type-Options': 'nosniff' });
-    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+    sendFile(res, file);
   });
 
   // ---------- Локальный профиль: на своём компьютере NEYAMI открывается без регистрации ----------
@@ -386,7 +422,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
       args.push(me.id);
     }
     const order = url.searchParams.get('sort') === 'top' ? 'likes DESC, t.created_at DESC' : 't.created_at DESC';
-    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 50));
+    const limit = Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get('limit'))) || 50));
     const rows = q(`${TRACK_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
                     ORDER BY ${order} LIMIT ${limit}`).all(...args);
     send(res, 200, { tracks: rows.map(toTrack) });
@@ -425,7 +461,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
       const fail = (err) => { out.destroy(); fs.rm(filePath, { force: true }, () => reject(err)); };
       req.on('data', (chunk) => {
         total += chunk.length;
-        if (total > MAX_UPLOAD) { req.destroy(); fail(new HttpError(413, 'Файл больше 100 МБ')); }
+        if (total > MAX_UPLOAD) { req.unpipe(out); fail(new HttpError(413, 'Файл больше 100 МБ')); }
       });
       req.on('error', fail);
       out.on('error', fail);
@@ -476,7 +512,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     const range = req.headers.range;
     if (!range) {
       res.writeHead(200, { ...base, 'Content-Length': size });
-      return fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+      return sendFile(res, filePath);
     }
     const m = /^bytes=(\d*)-(\d*)$/.exec(range);
     let start, end;
@@ -487,7 +523,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
       return res.end();
     }
     res.writeHead(206, { ...base, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 });
-    fs.createReadStream(filePath, { start, end }).on('error', () => res.destroy()).pipe(res);
+    sendFile(res, filePath, { start, end });
   });
 
   // Заранее скачать следующий трек очереди в кеш: переход начнётся без паузы
@@ -501,10 +537,11 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
 
   // Признаки звука считает браузер после прослушивания; сервер принимает их один раз
   route('POST', '/api/tracks/:id/features', async (req, res, p) => {
-    requireUser(req);
+    const me = requireUser(req);
     const id = Number(p.id);
-    const row = q('SELECT features, duration, energy_peak FROM catalog WHERE id = ?').get(id);
+    const row = q('SELECT user_id, sc_id, features, duration, energy_peak FROM catalog WHERE id = ?').get(id);
     if (!row) throw new HttpError(404, 'Трек не найден');
+    if (!row.sc_id && row.user_id !== me.id) throw new HttpError(403, 'Признаки своей записи присылает её автор');
     const body = await readJson(req);
     const features = sanitizeFeatures(body.features);
     if (!features) throw new HttpError(400, 'Нет признаков');
@@ -670,10 +707,10 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
   route('GET', '/api/users/:name', async (req, res, p) => {
     const me = currentUser(req);
     const u = q('SELECT id, username, bio, created_at FROM users WHERE username = ?').get(decodeParam(p.name));
-    if (!u) throw new HttpError(404, 'Пользователь не найден');
+    if (!u || u.id === sc.ownerId) throw new HttpError(404, 'Пользователь не найден');
     const followers = q('SELECT COUNT(*) AS n FROM follows WHERE artist_id = ?').get(u.id).n;
     const following = me ? Boolean(q('SELECT 1 FROM follows WHERE follower_id = ? AND artist_id = ?').get(me.id, u.id)) : false;
-    const tracks = q(`${TRACK_SELECT} WHERE t.user_id = ? ORDER BY t.created_at DESC`).all(me?.id ?? 0, u.id).map(toTrack);
+    const tracks = q(`${TRACK_SELECT} WHERE t.user_id = ? ORDER BY t.created_at DESC LIMIT 500`).all(me?.id ?? 0, u.id).map(toTrack);
     send(res, 200, { user: { ...u, followers, following }, tracks });
   });
 
@@ -853,13 +890,13 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
   route('POST', '/api/tracks/:id/listen', async (req, res, p) => {
     const me = requireUser(req);
     const id = Number(p.id);
-    const row = q('SELECT duration FROM catalog WHERE id = ?').get(id);
+    const row = q('SELECT user_id, sc_id, duration FROM catalog WHERE id = ?').get(id);
     if (!row) throw new HttpError(404, 'Трек не найден');
     if (getSettings(me.id).private_mode) return send(res, 202, { ok: true, stored: false });
     const body = await readJson(req);
     const duration = row.duration ?? Number(body.duration);
     if (!(duration > 0)) throw new HttpError(400, 'Неизвестна длительность');
-    if (!row.duration) q('UPDATE tracks SET duration = ? WHERE id = ?').run(duration, id);
+    if (!row.duration && (row.sc_id || row.user_id === me.id)) q('UPDATE tracks SET duration = ? WHERE id = ?').run(duration, id);
     const segments = Array.isArray(body.segments) ? body.segments.slice(0, 200) : [];
     const seeks = Array.isArray(body.seeks) ? body.seeks.slice(0, 50) : [];
     const upsert = q(`INSERT INTO track_heat (track_id, bin, heard, seeks) VALUES (?, ?, ?, ?)
@@ -948,7 +985,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
       'Cache-Control': ext === '.png' || ext === '.svg' ? 'public, max-age=86400' : 'no-cache',
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
+    sendFile(res, file);
   };
 
   const server = http.createServer(async (req, res) => {
@@ -965,6 +1002,7 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
         if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Метод не поддерживается');
         return serveStatic(req, res, url.pathname);
       }
+      if (!PUBLIC_API.has(url.pathname)) requireUser(req);
       for (const r of routes) {
         const m = r.method === req.method && r.re.exec(url.pathname);
         if (m) {
@@ -976,7 +1014,12 @@ export function createApp({ dataDir = path.join(ROOT, 'data'), downloader = crea
     } catch (err) {
       const known = err instanceof HttpError || err instanceof ScError;
       if (!known && err?.name !== 'AbortError') console.error(err);
-      if (!res.headersSent && !res.destroyed) send(res, err.status ?? 500, { error: known ? err.message : 'Внутренняя ошибка' });
+      if (!res.headersSent && !res.destroyed) {
+        const tooBig = err.status === 413;
+        send(res, err.status ?? 500, { error: known ? err.message : 'Внутренняя ошибка' }, tooBig ? { Connection: 'close' } : {});
+        // остаток слишком большого запроса недолго принимаем впустую: иначе клиент увидит обрыв, а не причину
+        if (tooBig) { req.resume(); setTimeout(() => req.destroy(), 2000).unref(); }
+      }
       else res.destroy();
     }
   });

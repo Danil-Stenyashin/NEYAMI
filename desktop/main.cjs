@@ -56,11 +56,13 @@ function writePrefs(patch) {
 
 // ---------- сервер ----------
 const bindAddress = () => lan ? undefined : '127.0.0.1';
-function portIsFree(p) {
+// Окно открывает localhost, а это бывает и ::1: там порт тоже не должна занимать чужая программа
+const portIsFree = async (p) => await canListen(p, bindAddress()) && await canListen(p, '::1');
+function canListen(p, host) {
   return new Promise((resolve) => {
-    const probe = net.createServer().once('error', () => resolve(false));
+    const probe = net.createServer().once('error', (e) => resolve(host === '::1' && ['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(e.code)));
     // On Windows a wildcard IPv6 probe can succeed while 127.0.0.1 is busy.
-    probe.listen(p, bindAddress(), () => probe.close(() => resolve(true)));
+    probe.listen(p, host, () => probe.close(() => resolve(true)));
   });
 }
 async function findPort() {
@@ -93,7 +95,8 @@ async function start() {
   const { createApp } = await import(pathToFileURL(path.join(ROOT, 'src', 'server.js')).href);
   port = previewDir ? previewPort : await findPort();
   server = createApp({ dataDir, downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined),
-    cacheMb: Number(config.NEYAMI_CACHE_MB) || undefined });
+    cacheMb: Number(config.NEYAMI_CACHE_MB) || undefined, localAccess: config.NEYAMI_LOCAL_LOGIN !== '0',
+    registration: config.NEYAMI_REGISTRATION !== '0' });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, bindAddress(), () => { port = server.address().port; resolve(); });
