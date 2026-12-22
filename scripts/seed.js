@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { seedDemo } from '../src/demo.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const result = seedDemo({ dataDir: process.env.DATA_DIR ?? path.join(ROOT, 'dist', 'test-library') });
+const result = await seedDemo({ dataDir: process.env.DATA_DIR ?? path.join(ROOT, 'dist', 'test-library') });
 if (result.skipped) {
   console.log('В базе уже есть треки — сид пропущен. Укажите пустую тестовую папку через DATA_DIR.');
 } else {

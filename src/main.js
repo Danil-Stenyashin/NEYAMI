@@ -48,8 +48,10 @@ function openApp(url) {
 
 const server = createApp({ dataDir: config.DATA_DIR, downloader: createDownloader(config.NEYAMI_YTDLP_PATH || undefined),
   cacheMb: Number(config.NEYAMI_CACHE_MB) || undefined,
-  // на VPS за прокси вход без пароля выключен всегда; NEYAMI_LOCAL_LOGIN=0 выключает его и дома
-  localAccess: config.NEYAMI_LOCAL_LOGIN !== '0' });
+  // Вход без пароля — только когда NEYAMI открывают на своём компьютере (--open) или явно включили.
+  // На сервере за прокси все запросы приходят с 127.0.0.1, и отличить хозяина от чужого нельзя.
+  localAccess: config.NEYAMI_LOCAL_LOGIN === '1' || (process.argv.includes('--open') && config.NEYAMI_LOCAL_LOGIN !== '0'),
+  registration: config.NEYAMI_REGISTRATION !== '0' });
 server.on('error', (err) => {
   if (err.code !== 'EADDRINUSE') throw err;
   console.error('Порт занят. Закройте второй сервер или измените PORT в .env.');

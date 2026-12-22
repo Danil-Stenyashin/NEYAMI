@@ -131,7 +131,7 @@ export function rankTranscodings(transcodings = []) {
 }
 export const pickTranscoding = (transcodings) => rankTranscodings(transcodings)[0] ?? null;
 
-export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null, clientId: fixedId = null, now = Date.now } = {}) {
+export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null, clientId: fixedId = null, now = Date.now, idleMs = 20_000 } = {}) {
   const idFile = dataDir ? path.join(dataDir, 'soundcloud-client-id.txt') : null;
   let clientId = fixedId;
   if (!clientId && idFile) {
@@ -142,7 +142,7 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
   const waiting = [];
 
   async function request(url, { signal, timeout = 15000, accept = 'application/json' } = {}) {
-    const signals = [AbortSignal.timeout(timeout), signal].filter(Boolean);
+    const signals = [timeout && AbortSignal.timeout(timeout), signal].filter(Boolean);
     let res;
     try {
       res = await doFetch(url, { headers: { 'User-Agent': UA, Accept: accept, 'Accept-Language': 'ru,en;q=0.8' },
@@ -310,18 +310,40 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
       try {
         const track = await get(`/tracks/${scId}`, {}, { signal });
         if (track.policy === 'BLOCK') throw new ScError(451, 'Трек недоступен в вашем регионе');
-        const streams = rankTranscodings(track.media?.transcodings);
+        const ranked = rankTranscodings(track.media?.transcodings);
+        // отрывок берём, только если целого трека нет вовсе: иначе разовый сбой сохранил бы в кеше 30 секунд вместо трека
+        const whole = ranked.filter((x) => !x.snipped);
+        const streams = whole.length ? whole : ranked;
         if (!streams.length) throw new ScError(422, 'SoundCloud не отдаёт звук этого трека');
         const params = track.track_authorization ? { track_authorization: track.track_authorization } : {};
         const fetchBin = async (href) => {
           const u = new URL(href);
           if (u.protocol !== 'https:' || !mediaHost(u.hostname)) throw new ScError(502, 'Неожиданный адрес звука');
-          const res = await request(u.href, { signal, timeout: 60000, accept: '*/*' });
-          if (!res.ok) throw new ScError(502, 'Звук не загрузился (' + res.status + ')');
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.length > MAX_AUDIO) throw new ScError(413, 'Слишком большой файл');
-          return buf;
+          // Ждём не весь файл, а очередной кусок: длинный микс на медленной сети качается дольше минуты
+          const stalled = new AbortController();
+          let timer;
+          const arm = () => { clearTimeout(timer); timer = setTimeout(() => stalled.abort(), idleMs); };
+          arm();
+          try {
+            const res = await request(u.href, { signal: signal ? AbortSignal.any([signal, stalled.signal]) : stalled.signal, timeout: 0, accept: '*/*' });
+            if (!res.ok) throw new ScError(502, 'Звук не загрузился (' + res.status + ')');
+            if (/html|json/i.test(res.headers.get('content-type') ?? '')) throw new ScError(502, 'Вместо звука пришла страница');
+            const chunks = [];
+            let size = 0;
+            for await (const chunk of res.body ?? []) {
+              arm();
+              size += chunk.length;
+              if (size > MAX_AUDIO) throw new ScError(413, 'Слишком большой файл');
+              chunks.push(chunk);
+            }
+            return Buffer.concat(chunks);
+          } catch (e) {
+            if (e instanceof ScError || signal?.aborted) throw e;
+            throw new ScError(502, 'Связь с SoundCloud оборвалась. Попробуйте ещё раз.');
+          } finally { clearTimeout(timer); }
         };
+        // один сбойный кусок из сотен — не повод бросать весь трек
+        const fetchPart = (href) => fetchBin(href).catch((e) => { if (e.status !== 502 || signal?.aborted) throw e; return fetchBin(href); });
         const download = async (pick) => {
           const { url } = await get(pick.url, params, { signal });
           if (pick.format.protocol === 'progressive') return { data: await fetchBin(url), type: 'audio/mpeg' };
@@ -332,12 +354,12 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
           let size = 0;
           // по восемь сегментов параллельно: часовой микс — это сотни коротких файлов
           for (let i = 0; i < pl.segments.length; i += 8) {
-            const got = await Promise.all(pl.segments.slice(i, i + 8).map(fetchBin));
+            const got = await Promise.all(pl.segments.slice(i, i + 8).map((href) => fetchPart(href)));
             for (const g of got) { size += g.length; parts.push(g); }
             if (size > MAX_AUDIO) throw new ScError(413, 'Слишком большой файл');
           }
           // фрагментированный MP4 (AAC, Opus) склеиваем в обычный файл с таблицей сэмплов — так работает перемотка
-          if (pl.init) return { data: remuxFragmented(await fetchBin(pl.init), parts), type: 'audio/mp4' };
+          if (pl.init) return { data: remuxFragmented(await fetchPart(pl.init), parts), type: 'audio/mp4' };
           const data = Buffer.concat(parts);
           if (data[0] === 0x47 && data[188] === 0x47) throw new ScError(415, 'Формат потока не поддерживается');
           return { data, type: streamKind(pick) === 'mp3' ? 'audio/mpeg' : streamKind(pick) === 'aac' ? 'audio/aac' : 'audio/ogg' };
@@ -347,6 +369,7 @@ export function createScApi({ fetch: doFetch = globalThis.fetch, dataDir = null,
         for (const candidate of streams) {
           try {
             ({ data, type } = await download(candidate));
+            if (/^\s*[<{]/.test(data.toString('latin1', 0, 64))) throw new ScError(502, 'Вместо звука пришла страница');
             pick = candidate;
             break;
           } catch (error) {

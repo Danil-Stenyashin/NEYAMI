@@ -18,8 +18,8 @@
 <style>
 :root {
   --bg: #faf9f5; --surface: #fff; --surface-2: #f0eee6; --border: #e6e3d9;
-  --text: #1f1e1d; --muted: #75736b; --faint: #a9a69c;
-  --accent: #c96442; --accent-hover: #b4553a; --accent-soft: #f3e4dc; --on-accent: #fff;
+  --text: #1f1e1d; --muted: #6b6962; --faint: #a9a69c;
+  --accent: #b85433; --accent-hover: #a54a2c; --accent-soft: #f3e4dc; --on-accent: #fff;
   --shadow: 0 1px 2px rgba(31, 30, 29, .04), 0 12px 40px rgba(31, 30, 29, .08);
   --serif: ui-serif, "Iowan Old Style", "Sitka Text", Charter, Georgia, "Times New Roman", serif;
   --sans: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
@@ -65,7 +65,9 @@ p { margin: 0; }
 .btn svg { width: 18px; height: 18px; flex: none; }
 .btn small { font-weight: 400; opacity: .75; }
 .not-win .btn.win { order: 2; }
-.meta { margin-top: 16px; font-size: 14px; color: var(--faint); }
+.btn.phone, .mobile .btn.web { display: none; }
+.mobile .btn.phone { display: inline-flex; }
+.meta { margin-top: 16px; font-size: 14px; color: var(--muted); }
 
 .shot { margin: 8px 0 0; }
 .shot img { display: block; width: 100%; height: auto; border-radius: 14px; border: 1px solid var(--border); box-shadow: var(--shadow); }
@@ -102,7 +104,7 @@ p code { background: var(--surface-2); padding: 2px 6px; border-radius: 6px; }
 .faq details[open] summary::after { content: '−'; }
 .faq details p { margin-top: 10px; color: var(--muted); max-width: 50em; }
 
-footer { margin-top: 110px; padding: 30px 0 48px; border-top: 1px solid var(--border); color: var(--faint); font-size: 14px; display: flex; flex-wrap: wrap; gap: 12px 28px; justify-content: space-between; }
+footer { margin-top: 110px; padding: 30px 0 48px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; display: flex; flex-wrap: wrap; gap: 12px 28px; justify-content: space-between; }
 footer p { max-width: 44em; }
 footer nav { display: flex; gap: 22px; }
 
@@ -140,6 +142,7 @@ footer nav { display: flex; gap: 22px; }
       <h1>Весь SoundCloud. Волна, которая знает ваш вкус.</h1>
       <p class="lead">Спокойный музыкальный плеер для Windows и браузера. Ищите и слушайте открытый каталог SoundCloud без входа, сводите треки как DJ и получайте рекомендации, которые объясняют свой выбор.</p>
       <div class="actions">
+        <a class="btn primary phone" href="#web">Как слушать с телефона</a>
         <a class="btn primary win" href="https://github.com/Danil-Stenyashin/NEYAMI/releases/latest/download/NEYAMI-Setup.exe">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 20h14"/></svg>
           Скачать для Windows <small>x64</small>
@@ -234,7 +237,7 @@ footer nav { display: flex; gap: 22px; }
         </div>
         <pre><code>git clone https://github.com/Danil-Stenyashin/NEYAMI
 cd NEYAMI
-npm start</code></pre>
+npm run app</code></pre>
       </div>
     </section>
 
@@ -299,7 +302,10 @@ npm start</code></pre>
 (() => {
   const platform = navigator.userAgentData?.platform || navigator.platform || '';
   const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
-  if (platform && !/Win/i.test(platform) && !mobile) {
+  if (mobile) { // установщик для Windows на телефоне не нужен
+    document.body.classList.add('mobile', 'not-win');
+    document.querySelector('.btn.win').classList.remove('primary');
+  } else if (platform && !/Win/i.test(platform)) {
     document.body.classList.add('not-win');
     document.querySelector('.btn.win').classList.remove('primary');
     document.querySelector('.btn.web').classList.add('primary');
